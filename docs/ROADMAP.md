@@ -13,3 +13,11 @@ Gate and matrix: [test-records/beta-0.2.0-gate.md](test-records/beta-0.2.0-gate.
 5. Regression matrix including NS scope; then OperatorHub track.
 6. Ascertain: `enabled=true` **without** `*-ip` annotations → no init, guest network unchanged (label-only is not a rewrite).
 7. Ascertain / fix: RHEL guests with **SELinux enforcing** (in-place edit vs new NM keyfile; restorecon/fcontext if needed — 0.2.0 has no SELinux handling).
+
+## Research (after 0.2.1 is stable)
+
+**`IPRewriteClaim`** — companion CRD for site-specific desired IP/DNS; keep `enabled` + `applied` on the VM. Candidate **0.2.2** or **1.0** (Hub/SCC/catalog first).
+
+Design notes and delivery sketch: [research/iprewriteclaim.md](research/iprewriteclaim.md).
+
+**Not** part of the 0.2.1 delivery order.

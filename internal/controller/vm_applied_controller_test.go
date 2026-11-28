@@ -81,10 +81,10 @@ func TestGuestReportsExpectedIPv4(t *testing.T) {
 
 func TestDesiredIPv4s(t *testing.T) {
 	anns := map[string]string{
-		"iprewrite.reip.io/eth0-ip":  "192.168.100.60/24;192.168.100.1",
-		"iprewrite.reip.io/dns":      "8.8.8.8",
-		"iprewrite.reip.io/applied":  "deadbeef",
-		"unrelated":                  "x",
+		"iprewrite.reip.io/eth0-ip": "192.168.100.60/24;192.168.100.1",
+		"iprewrite.reip.io/dns":     "8.8.8.8",
+		"iprewrite.reip.io/applied": "deadbeef",
+		"unrelated":                 "x",
 	}
 	got := desiredIPv4s(anns)
 	if len(got) != 1 || got[0] != "192.168.100.60" {

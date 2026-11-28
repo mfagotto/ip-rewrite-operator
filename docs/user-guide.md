@@ -91,6 +91,17 @@ Publishing bundle/catalog images is a **maintainer** task: [olm.md](olm.md).
 
 ## 4. Cluster configuration
 
+**Admin contract (one sentence):** The operator may act only in namespaces listed on `IPRewriteConfig`; a VM is rewritten only if its pod template has `iprewrite.reip.io/enabled=true` and at least one `iprewrite.reip.io/*-ip` (optional `dns`); unchanged IPs skip rewrite when `applied` matches.
+
+### Who owns what
+
+| Role | Owns | Responsibility |
+|------|------|----------------|
+| **Platform / cluster admin** | `IPRewriteConfig` (`targetNamespaces`, init image, SCC, webhook policy) | Decides *where* rewrite is allowed and how the operator runs |
+| **App / VM owner** (or GitOps for that namespace) | VM template **label** + IP/DNS **annotations** | Decides *which* VMs rewrite and *what* address/DNS they get |
+
+Listing a namespace on `IPRewriteConfig` does **not** enable rewrite for every VM there. Each VM must still opt in.
+
 The operator is configured with a cluster-scoped `IPRewriteConfig` (name `cluster`):
 
 ```yaml
@@ -142,7 +153,19 @@ Put labels and annotations on **`spec.template.metadata`** so KubeVirt copies th
 
 Copy-paste fragments: [examples/vm-snippet.yaml](../examples/vm-snippet.yaml).
 
-**The label is the opt-in.** IP annotations alone do not inject the init container.
+**Two gates:** (1) VM namespace ∈ `targetNamespaces`, and (2) template label `enabled=true`.  
+**The label is the per-VM opt-in** — IP annotations alone do not inject.  
+**Label alone is not a rewrite** — without at least one `*-ip` annotation, the webhook admits the pod unmodified and the disk is untouched.
+
+### When rewrite does / does not run
+
+| Situation | Result |
+|-----------|--------|
+| Namespace **not** in `targetNamespaces` (even if `enabled=true`) | No init inject (0.2.1+) |
+| Namespace allowed, **no** `enabled=true` | Webhook not invoked; no rewrite |
+| `enabled=true`, **no** `*-ip` | No inject; guest network unchanged |
+| `enabled` + IPs, `applied` matches desired fingerprint | No inject (noop restart) |
+| `enabled` + IPs, `applied` missing or mismatch | Init inject → offline rewrite → `applied` stamped after guest agent confirms |
 
 ### Choosing `<iface>` (important in 0.2.0)
 

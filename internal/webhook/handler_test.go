@@ -117,8 +117,8 @@ func TestDesiredConfigFingerprintStable(t *testing.T) {
 	a := map[string]string{
 		"iprewrite.reip.io/dns":     "8.8.8.8,1.1.1.1",
 		"iprewrite.reip.io/eth0-ip": "192.168.100.60/24;192.168.100.1",
-		AppliedAnnotation:          "should-be-ignored",
-		"unrelated":                "x",
+		AppliedAnnotation:           "should-be-ignored",
+		"unrelated":                 "x",
 	}
 	b := map[string]string{
 		"iprewrite.reip.io/eth0-ip": "192.168.100.60/24;192.168.100.1",
@@ -197,6 +197,90 @@ func TestHandleSkipsOutsideTargetNamespaces(t *testing.T) {
 	})
 	if !resp.Allowed || len(resp.Patches) != 0 {
 		t.Fatalf("expected allow with no patches outside targetNamespaces, got allowed=%v patches=%d", resp.Allowed, len(resp.Patches))
+	}
+}
+
+// TestPhase0aGAScopeMatrix mirrors the 0.2.0 matrix scope checks that gate 0.2.1 Phase 0a.
+// The out-of-NS + enabled=true case FAILED on 0.2.0 and must PASS here (no inject).
+func TestPhase0aGAScopeMatrix(t *testing.T) {
+	type tc struct {
+		name        string
+		podNS       string
+		targetNS    []string
+		annotations map[string]string
+		wantInject  bool
+	}
+	cases := []tc{
+		{
+			name:       "in-scope enabled+ip injects",
+			podNS:      "vm-net-demo",
+			targetNS:   []string{"vm-net-demo"},
+			wantInject: true,
+		},
+		{
+			name:       "out-of-NS enabled+ip must NOT inject (0.2.0 FAIL → 0.2.1 PASS)",
+			podNS:      "foreign-ns",
+			targetNS:   []string{"vm-net-demo"},
+			wantInject: false,
+		},
+		{
+			name:       "in-scope but empty targetNamespaces list skips",
+			podNS:      "vm-net-demo",
+			targetNS:   nil,
+			wantInject: false,
+		},
+		{
+			name:     "in-scope enabled without *-ip skips (label-only ≠ rewrite)",
+			podNS:    "vm-net-demo",
+			targetNS: []string{"vm-net-demo"},
+			annotations: map[string]string{
+				// no *-ip / dns
+			},
+			wantInject: false,
+		},
+		{
+			name:     "multi targetNS includes pod NS",
+			podNS:    "team-b",
+			targetNS: []string{"team-a", "team-b"},
+			wantInject: true,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pod := rewritePod(c.podNS)
+			if c.annotations != nil {
+				pod.Annotations = c.annotations
+			}
+			raw, err := json.Marshal(pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cl client.Client
+			if c.targetNS == nil {
+				cfg := &iprewritev1alpha1.IPRewriteConfig{
+					ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+					Spec:       iprewritev1alpha1.IPRewriteConfigSpec{TargetNamespaces: []string{}},
+				}
+				cl = fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cfg).Build()
+			} else {
+				cl = fakeClientWithTargetNS(t, c.targetNS...)
+			}
+			h := &Handler{Client: cl, InitContainerImage: "init:dev", RequestKVMDevice: true}
+			resp := h.Handle(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Namespace: c.podNS,
+					Object:    runtime.RawExtension{Raw: raw},
+				},
+			})
+			if !resp.Allowed {
+				t.Fatalf("expected Allowed (fail-open for pod)")
+			}
+			gotInject := len(resp.Patches) > 0
+			if gotInject != c.wantInject {
+				t.Fatalf("inject=%v want %v (patches=%d)", gotInject, c.wantInject, len(resp.Patches))
+			}
+		})
 	}
 }
 
