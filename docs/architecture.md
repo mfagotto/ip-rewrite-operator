@@ -31,6 +31,7 @@ sequenceDiagram
   API->>API: MWC objectSelector<br/>enabled=true
   API->>WH: AdmissionReview (Pod CREATE)
 
+  WH->>WH: Skip if NS not in targetNamespaces
   WH->>WH: Skip if live migration
   WH->>WH: Skip if applied == desired fingerprint
   WH->>WH: Map annotations → IPREWRITE_* env<br/>Mount/attach PVC disks
@@ -74,10 +75,10 @@ flowchart LR
 
 | Piece | Role |
 |-------|------|
-| Mutating webhook (`internal/webhook`) | On Pod CREATE with `enabled=true`: skip migration / matching `applied`; otherwise inject `ip-rewrite` init with disk mounts and env |
+| Mutating webhook (`internal/webhook`) | On Pod CREATE with `enabled=true`: skip if NS ∉ `targetNamespaces`, migration, or matching `applied`; otherwise inject `ip-rewrite` init with disk mounts and env |
 | Init image (`images/init`) | libguestfs direct backend: OS detect → RHEL (Augeas) or Windows (`virt-windows-ip-rewrite` / hivex) |
 | VMApplied controller (`internal/controller`) | When guest agent shows expected IPv4, patch template `applied` fingerprint |
-| `IPRewriteConfig` | Cluster config: init image, SCC, `targetNamespaces` (gates **applied** stamping in 0.2.0; see user guide) |
+| `IPRewriteConfig` | Cluster config: init image, SCC, `targetNamespaces` (gates **init inject** and **applied** stamping; see user guide) |
 
 ---
 

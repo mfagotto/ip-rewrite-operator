@@ -100,7 +100,7 @@ metadata:
   name: cluster
 spec:
   targetNamespaces:
-    - my-vms                    # namespaces where applied-stamping is allowed
+    - my-vms                    # namespaces where init inject + applied stamping are allowed
   virtLauncherServiceAccountNames:
     - default
   initContainerImage: quay.io/mfagotto/ip-rewrite-operator:init-0.2.0
@@ -213,8 +213,8 @@ Edit `iprewrite.reip.io/<iface>-ip` and/or `dns` on the template. The fingerprin
 - PVC-backed disks only; live migration pods are skipped
 - Webhook failure policy is `Ignore` (fail-open if the webhook is unavailable)
 - Guests: RHEL and Windows only (not CentOS Stream)
-- **0.2.0 — namespace scope:** `spec.targetNamespaces` controls **`applied` stamping**, not init injection. Any namespace where a VM has `enabled=true` can receive the init container. Do not set that label outside the namespaces you intend to manage.
-- **0.2.0 — NIC identity:** selection uses the guest-oriented `<iface>` in the annotation key (exact match on Linux; logical name on single-NIC Windows). Prefer confirming the Linux device name on each image.
+- **Namespace scope:** `spec.targetNamespaces` gates **both** init injection and `applied` stamping. Pods outside that list are admitted unmodified even if `enabled=true`. If the config cannot be read, the webhook fail-opens (no inject). *(0.2.0 did not enforce NS on inject; fixed in 0.2.1.)*
+- **NIC identity:** selection uses the guest-oriented `<iface>` in the annotation key (exact match on Linux; logical name on single-NIC Windows). Prefer confirming the Linux device name on each image.
 
 ---
 
@@ -222,8 +222,8 @@ Edit `iprewrite.reip.io/<iface>-ip` and/or `dns` on the template. The fingerprin
 
 | Symptom | What to check |
 |---------|----------------|
-| No init injected | Label `iprewrite.reip.io/enabled=true` on **template** labels; webhook CA bundle present; `applied` does not already match the current IP/DNS |
-| Init runs in an unexpected namespace | Expected in 0.2.0 whenever `enabled=true`. Remove the label outside intended namespaces |
+| No init injected | Label `iprewrite.reip.io/enabled=true` on **template** labels; VM namespace in `targetNamespaces`; webhook CA bundle present; `applied` does not already match the current IP/DNS |
+| Init runs in an unexpected namespace | Confirm `IPRewriteConfig.spec.targetNamespaces`; only listed namespaces receive inject |
 | Linux rewrite fails / interface not found | `<iface>` must match the guest NIC (`enp1s0` vs `eth0` on RHEL 10 is a common mistake) |
 | Init fails OS detection | Supported guest OS; root PVC mounted into the init; image tag `init-0.2.0` |
 | `applied` never stamped | Guest agent connected; expected IPv4 visible to the agent; VM namespace listed in `targetNamespaces`; label still `enabled=true` |

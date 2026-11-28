@@ -111,6 +111,7 @@ func main() {
 	}
 
 	handler := &ipwebhook.Handler{
+		Client:                  mgr.GetClient(),
 		InitContainerImage:      initContainerImage,
 		InitContainerPullPolicy: corev1.PullPolicy(initContainerPullPolicy),
 		RequestKVMDevice:        requestKVMDevice,

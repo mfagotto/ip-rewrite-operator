@@ -51,4 +51,4 @@ OLM bundle checks: `make bundle-validate` (see [docs/olm.md](docs/olm.md)).
 
 ## Status and next steps
 
-**0.2.0** is the current beta line. Known limits and adoption guidance live in the [user guide](docs/user-guide.md). Planned follow-ups (namespace-scope fix, NIC identity by MAC, and more): [roadmap](docs/ROADMAP.md).
+**0.2.0** is the released beta line. Branch **`0.2.1`** starts with webhook `targetNamespaces` enforcement (Phase 0a). Limits and day-2 guidance: [user guide](docs/user-guide.md). Remaining work: [roadmap](docs/ROADMAP.md).

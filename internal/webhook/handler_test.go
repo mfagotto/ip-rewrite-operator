@@ -15,14 +15,62 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	virtv1 "kubevirt.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+
+	iprewritev1alpha1 "github.com/mfagotto/ip-rewrite-operator/api/v1alpha1"
 )
+
+func testScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := iprewritev1alpha1.AddToScheme(s); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	return s
+}
+
+func fakeClientWithTargetNS(t *testing.T, namespaces ...string) client.Client {
+	t.Helper()
+	cfg := &iprewritev1alpha1.IPRewriteConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+		Spec: iprewritev1alpha1.IPRewriteConfigSpec{
+			TargetNamespaces: namespaces,
+		},
+	}
+	return fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cfg).Build()
+}
+
+func rewritePod(ns string) corev1.Pod {
+	return corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "virt-launcher-x",
+			Namespace: ns,
+			Labels: map[string]string{
+				EnabledLabel: "true",
+			},
+			Annotations: map[string]string{
+				"iprewrite.reip.io/eth0-ip": "10.0.2.100/24;10.0.2.1",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "rootdisk",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rootdisk"},
+				},
+			}},
+			Containers: []corev1.Container{{Name: "compute", Image: "kubevirt/virt-launcher"}},
+		},
+	}
+}
 
 func TestAnnotationsToEnvVars(t *testing.T) {
 	env := annotationsToEnvVars(map[string]string{
 		"iprewrite.reip.io/eth0-ip": "10.0.2.100/24;10.0.2.1",
-		"iprewrite.reip.io/dns":    "10.0.2.10,10.0.2.11",
-		"other.io/foo":                    "bar",
+		"iprewrite.reip.io/dns":     "10.0.2.10,10.0.2.11",
+		"other.io/foo":              "bar",
 	})
 	if len(env) != 2 {
 		t.Fatalf("expected 2 env vars, got %d", len(env))
@@ -49,10 +97,15 @@ func TestHandleMigrationSkip(t *testing.T) {
 		},
 	}
 	raw, _ := json.Marshal(pod)
-	h := &Handler{InitContainerImage: "test:latest", RequestKVMDevice: true}
+	h := &Handler{
+		Client:             fakeClientWithTargetNS(t, "my-vms"),
+		InitContainerImage: "test:latest",
+		RequestKVMDevice:   true,
+	}
 	resp := h.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
-			Object: runtime.RawExtension{Raw: raw},
+			Namespace: "my-vms",
+			Object:    runtime.RawExtension{Raw: raw},
 		},
 	})
 	if !resp.Allowed || len(resp.Patches) != 0 {
@@ -64,8 +117,8 @@ func TestDesiredConfigFingerprintStable(t *testing.T) {
 	a := map[string]string{
 		"iprewrite.reip.io/dns":     "8.8.8.8,1.1.1.1",
 		"iprewrite.reip.io/eth0-ip": "192.168.100.60/24;192.168.100.1",
-		AppliedAnnotation:                  "should-be-ignored",
-		"unrelated":                        "x",
+		AppliedAnnotation:          "should-be-ignored",
+		"unrelated":                "x",
 	}
 	b := map[string]string{
 		"iprewrite.reip.io/eth0-ip": "192.168.100.60/24;192.168.100.1",
@@ -87,27 +140,17 @@ func TestHandleSkipsWhenAppliedMatches(t *testing.T) {
 		"iprewrite.reip.io/dns":     "10.0.2.10,10.0.2.11",
 	}
 	anns[AppliedAnnotation] = DesiredConfigFingerprint(anns)
-	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "virt-launcher-x",
-			Labels:      map[string]string{EnabledLabel: "true"},
-			Annotations: anns,
-		},
-		Spec: corev1.PodSpec{
-			Volumes: []corev1.Volume{{
-				Name: "rootdisk",
-				VolumeSource: corev1.VolumeSource{
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rootdisk"},
-				},
-			}},
-			Containers: []corev1.Container{{Name: "compute", Image: "kubevirt/virt-launcher"}},
-		},
-	}
+	pod := rewritePod("my-vms")
+	pod.Annotations = anns
 	raw, _ := json.Marshal(pod)
-	h := &Handler{InitContainerImage: "init:dev"}
+	h := &Handler{
+		Client:             fakeClientWithTargetNS(t, "my-vms"),
+		InitContainerImage: "init:dev",
+	}
 	resp := h.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
-			Object: runtime.RawExtension{Raw: raw},
+			Namespace: "my-vms",
+			Object:    runtime.RawExtension{Raw: raw},
 		},
 	})
 	if !resp.Allowed || len(resp.Patches) != 0 {
@@ -116,35 +159,18 @@ func TestHandleSkipsWhenAppliedMatches(t *testing.T) {
 }
 
 func TestHandleInjectsInit(t *testing.T) {
-	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "virt-launcher-x",
-			Labels: map[string]string{
-				EnabledLabel: "true",
-			},
-			Annotations: map[string]string{
-				"iprewrite.reip.io/eth0-ip": "10.0.2.100/24;10.0.2.1",
-			},
-		},
-		Spec: corev1.PodSpec{
-			Volumes: []corev1.Volume{{
-				Name: "rootdisk",
-				VolumeSource: corev1.VolumeSource{
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rootdisk"},
-				},
-			}},
-			Containers: []corev1.Container{{Name: "compute", Image: "kubevirt/virt-launcher"}},
-		},
-	}
+	pod := rewritePod("my-vms")
 	raw, _ := json.Marshal(pod)
 	h := &Handler{
+		Client:                  fakeClientWithTargetNS(t, "my-vms"),
 		InitContainerImage:      "init:dev",
 		InitContainerPullPolicy: corev1.PullIfNotPresent,
 		RequestKVMDevice:        true,
 	}
 	resp := h.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
-			Object: runtime.RawExtension{Raw: raw},
+			Namespace: "my-vms",
+			Object:    runtime.RawExtension{Raw: raw},
 		},
 	})
 	if !resp.Allowed {
@@ -152,6 +178,61 @@ func TestHandleInjectsInit(t *testing.T) {
 	}
 	if len(resp.Patches) == 0 {
 		t.Fatalf("expected JSON patches for init injection")
+	}
+}
+
+func TestHandleSkipsOutsideTargetNamespaces(t *testing.T) {
+	pod := rewritePod("other-ns")
+	raw, _ := json.Marshal(pod)
+	h := &Handler{
+		Client:             fakeClientWithTargetNS(t, "my-vms"),
+		InitContainerImage: "init:dev",
+		RequestKVMDevice:   true,
+	}
+	resp := h.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "other-ns",
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if !resp.Allowed || len(resp.Patches) != 0 {
+		t.Fatalf("expected allow with no patches outside targetNamespaces, got allowed=%v patches=%d", resp.Allowed, len(resp.Patches))
+	}
+}
+
+func TestHandleSkipsWhenNoClient(t *testing.T) {
+	pod := rewritePod("my-vms")
+	raw, _ := json.Marshal(pod)
+	h := &Handler{
+		InitContainerImage: "init:dev",
+		RequestKVMDevice:   true,
+	}
+	resp := h.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "my-vms",
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if !resp.Allowed || len(resp.Patches) != 0 {
+		t.Fatalf("expected allow with no patches when Client is nil, got allowed=%v patches=%d", resp.Allowed, len(resp.Patches))
+	}
+}
+
+func TestHandleSkipsWhenNoIPRewriteConfig(t *testing.T) {
+	pod := rewritePod("my-vms")
+	raw, _ := json.Marshal(pod)
+	h := &Handler{
+		Client:             fake.NewClientBuilder().WithScheme(testScheme(t)).Build(),
+		InitContainerImage: "init:dev",
+	}
+	resp := h.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "my-vms",
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if !resp.Allowed || len(resp.Patches) != 0 {
+		t.Fatalf("expected allow with no patches when config missing, got allowed=%v patches=%d", resp.Allowed, len(resp.Patches))
 	}
 }
 

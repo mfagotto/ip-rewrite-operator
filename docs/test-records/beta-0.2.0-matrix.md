@@ -36,7 +36,7 @@ Impact: parallel rewrite wall (~120s) is much closer to the slowest single guest
 | Check | Result | Detail |
 |---|---|---|
 | Granular: target NS, IP ann, **no** `enabled` label | **PASS** | No `ip-rewrite` init, no `applied` |
-| Namespace: NS **not** in `targetNamespaces`, but `enabled=true` | **FAIL** (known limitation) | Init **was** injected. Webhook only matches `enabled` label; **`targetNamespaces` is enforced for `applied` stamping, not for init injection.** Tracked as a **bug / fix in 0.2.1** (webhook must skip mutate when pod NS ∉ `IPRewriteConfig.spec.targetNamespaces`). Acceptable for 0.2.0 beta only if operators treat `enabled` as cluster-wide opt-in and keep labels off outside intended NS. |
+| Namespace: NS **not** in `targetNamespaces`, but `enabled=true` | **FAIL** on **0.2.0** (known limitation) | Init **was** injected on 0.2.0. Webhook only matched `enabled`; `targetNamespaces` gated `applied` only. **Fixed in 0.2.1** (webhook skips inject when pod NS ∉ `targetNamespaces`). Re-verify on the 0.2.1 regression matrix. |
 
 ## How timings are measured
 

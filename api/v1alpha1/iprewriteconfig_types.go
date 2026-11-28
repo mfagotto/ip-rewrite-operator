@@ -11,9 +11,11 @@ import (
 
 // IPRewriteConfigSpec defines the desired state of IPRewriteConfig.
 type IPRewriteConfigSpec struct {
-	// TargetNamespaces are namespaces where virt-launcher pods may run with
-	// IP rewrite enabled. The operator grants SCC use to virt-launcher
-	// ServiceAccounts in these namespaces when ManageSCC is true.
+	// TargetNamespaces are namespaces where IP rewrite may run. The mutating
+	// webhook injects the init container only for pods in these namespaces;
+	// the applied reconciler stamps fingerprints only here. When ManageSCC is
+	// true, the operator also grants SCC use to virt-launcher ServiceAccounts
+	// in these namespaces.
 	// +optional
 	TargetNamespaces []string `json:"targetNamespaces,omitempty"`
 

@@ -19,9 +19,13 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
 	virtv1 "kubevirt.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+
+	iprewritev1alpha1 "github.com/mfagotto/ip-rewrite-operator/api/v1alpha1"
 )
 
 const (
@@ -48,10 +52,14 @@ const (
 
 	// MutatePodPath is the admission webhook HTTP path.
 	MutatePodPath = "/mutate-v1-pod"
+
+	// ipConfigName is the conventional singleton IPRewriteConfig.
+	ipConfigName = "cluster"
 )
 
 // Handler mutates pods labeled for IP rewrite.
 type Handler struct {
+	Client                  client.Client
 	InitContainerImage      string
 	RequestKVMDevice        bool
 	InitContainerPullPolicy corev1.PullPolicy
@@ -79,6 +87,16 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 			logger.Info("Init container already present, skipping injection")
 			return admission.Allowed("")
 		}
+	}
+
+	ns := req.Namespace
+	if ns == "" {
+		ns = pod.Namespace
+	}
+	if !h.namespaceTargeted(ctx, ns) {
+		logger.Info("Namespace not in IPRewriteConfig.targetNamespaces, skipping injection",
+			"namespace", ns)
+		return admission.Allowed("")
 	}
 
 	envVars := annotationsToEnvVars(pod.Annotations)
@@ -155,6 +173,37 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 		"volumeDevices", len(volumeDevices))
 
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
+}
+
+// namespaceTargeted reports whether ns is listed in any IPRewriteConfig.targetNamespaces.
+// If the config cannot be read, returns false (admit unmodified — fail-open for the pod,
+// conservative for rewrite). Matches VMApplied gating.
+func (h *Handler) namespaceTargeted(ctx context.Context, ns string) bool {
+	if ns == "" || h.Client == nil {
+		return false
+	}
+	list := &iprewritev1alpha1.IPRewriteConfigList{}
+	if err := h.Client.List(ctx, list); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list IPRewriteConfig, skipping injection (fail-open)")
+		return false
+	}
+	for i := range list.Items {
+		for _, t := range list.Items[i].Spec.TargetNamespaces {
+			if t == ns {
+				return true
+			}
+		}
+	}
+	cfg := &iprewritev1alpha1.IPRewriteConfig{}
+	if err := h.Client.Get(ctx, types.NamespacedName{Name: ipConfigName}, cfg); err != nil {
+		return false
+	}
+	for _, t := range cfg.Spec.TargetNamespaces {
+		if t == ns {
+			return true
+		}
+	}
+	return false
 }
 
 func annotationsToEnvVars(annotations map[string]string) []corev1.EnvVar {

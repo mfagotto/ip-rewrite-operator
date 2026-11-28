@@ -18,7 +18,9 @@ Living results table (per-OS + mass + scope): [beta-0.2.0-matrix.md](beta-0.2.0-
 
 ## Known limitation (accepted for 0.2.0)
 
-Webhook init injection does **not** enforce `IPRewriteConfig.spec.targetNamespaces` (label `enabled=true` is enough). Mitigation: never set that label outside intended namespaces. Tracked in 0.2.1 Phase 0a ([roadmap](../ROADMAP.md)).
+Webhook init injection in **0.2.0** does **not** enforce `IPRewriteConfig.spec.targetNamespaces` (label `enabled=true` is enough). Mitigation for 0.2.0 installs: never set that label outside intended namespaces.
+
+**0.2.1:** fixed in Phase 0a — webhook skips inject when the pod namespace is not listed (see [roadmap](../ROADMAP.md)).
 
 ## Product docs synced
 
