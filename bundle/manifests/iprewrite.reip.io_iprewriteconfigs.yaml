@@ -31,8 +31,14 @@ spec:
             spec:
               type: object
               properties:
+                targetNamespaceMode:
+                  type: string
+                  description: AllowList (default) limits rewrite to targetNamespaces; All allows any namespace when the VM opts in.
+                  enum: [AllowList, All]
+                  default: AllowList
                 targetNamespaces:
                   type: array
+                  description: Allow-list when targetNamespaceMode is AllowList. Ignored for inject gating when mode is All; may still list NS for SCC subject bindings.
                   items:
                     type: string
                 virtLauncherServiceAccountNames:

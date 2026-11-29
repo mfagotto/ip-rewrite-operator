@@ -9,13 +9,33 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// Target namespace selection modes for IPRewriteConfigSpec.TargetNamespaceMode.
+const (
+	// TargetNamespaceModeAllowList limits rewrite to TargetNamespaces (default).
+	// An empty TargetNamespaces list means no namespaces (deny all).
+	TargetNamespaceModeAllowList = "AllowList"
+	// TargetNamespaceModeAll allows rewrite in any namespace when the VM opts in
+	// (enabled label). TargetNamespaces is ignored for gating. SCC auto-binding
+	// still uses TargetNamespaces only — see ManageSCC docs.
+	TargetNamespaceModeAll = "All"
+)
+
 // IPRewriteConfigSpec defines the desired state of IPRewriteConfig.
 type IPRewriteConfigSpec struct {
-	// TargetNamespaces are namespaces where IP rewrite may run. The mutating
-	// webhook injects the init container only for pods in these namespaces;
-	// the applied reconciler stamps fingerprints only here. When ManageSCC is
-	// true, the operator also grants SCC use to virt-launcher ServiceAccounts
-	// in these namespaces.
+	// TargetNamespaceMode selects how TargetNamespaces is interpreted.
+	// AllowList (default): only listed namespaces. All: any namespace (VM must
+	// still set enabled=true). Empty TargetNamespaces with AllowList denies all.
+	// +kubebuilder:default=AllowList
+	// +kubebuilder:validation:Enum=AllowList;All
+	// +optional
+	TargetNamespaceMode string `json:"targetNamespaceMode,omitempty"`
+
+	// TargetNamespaces is the allow-list when TargetNamespaceMode is AllowList.
+	// Ignored for inject/applied gating when mode is All. When ManageSCC is true
+	// and mode is AllowList, SCC use is granted to virt-launcher ServiceAccounts
+	// in these namespaces. When mode is All, the operator does not auto-expand
+	// SCC bindings to every namespace (use AllowList for SCC subjects, or manage
+	// SCC bindings out of band).
 	// +optional
 	TargetNamespaces []string `json:"targetNamespaces,omitempty"`
 
@@ -85,4 +105,34 @@ type IPRewriteConfigList struct {
 
 func init() {
 	SchemeBuilder.Register(&IPRewriteConfig{}, &IPRewriteConfigList{})
+}
+
+// NamespaceAllowed reports whether rewrite may run in ns for this config.
+// Unknown modes are treated as AllowList for safety.
+func (s IPRewriteConfigSpec) NamespaceAllowed(ns string) bool {
+	if ns == "" {
+		return false
+	}
+	mode := s.TargetNamespaceMode
+	if mode == "" {
+		mode = TargetNamespaceModeAllowList
+	}
+	switch mode {
+	case TargetNamespaceModeAll:
+		return true
+	case TargetNamespaceModeAllowList:
+		for _, t := range s.TargetNamespaces {
+			if t == ns {
+				return true
+			}
+		}
+		return false
+	default:
+		for _, t := range s.TargetNamespaces {
+			if t == ns {
+				return true
+			}
+		}
+		return false
+	}
 }

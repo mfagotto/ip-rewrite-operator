@@ -120,10 +120,8 @@ func (r *VMAppliedReconciler) namespaceTargeted(ctx context.Context, ns string) 
 		return false
 	}
 	for i := range list.Items {
-		for _, t := range list.Items[i].Spec.TargetNamespaces {
-			if t == ns {
-				return true
-			}
+		if list.Items[i].Spec.NamespaceAllowed(ns) {
+			return true
 		}
 	}
 	// Fallback: conventional singleton name.
@@ -131,12 +129,7 @@ func (r *VMAppliedReconciler) namespaceTargeted(ctx context.Context, ns string) 
 	if err := r.Get(ctx, types.NamespacedName{Name: ipConfigName}, cfg); err != nil {
 		return false
 	}
-	for _, t := range cfg.Spec.TargetNamespaces {
-		if t == ns {
-			return true
-		}
-	}
-	return false
+	return cfg.Spec.NamespaceAllowed(ns)
 }
 
 // SetupWithManager registers the controller.

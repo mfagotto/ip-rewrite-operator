@@ -11,6 +11,7 @@ metadata:
           "kind": "IPRewriteConfig",
           "metadata": { "name": "cluster" },
           "spec": {
+            "targetNamespaceMode": "AllowList",
             "targetNamespaces": ["vm-net-demo"],
             "requestKVMDevice": true,
             "manageSCC": true,

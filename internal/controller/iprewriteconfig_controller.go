@@ -63,9 +63,22 @@ func (r *IPRewriteConfigReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if len(saNames) == 0 {
 		saNames = []string{"default"}
 	}
+
+	mode := cfg.Spec.TargetNamespaceMode
+	if mode == "" {
+		mode = iprewritev1alpha1.TargetNamespaceModeAllowList
+	}
+	// Mode All: do not auto-bind SCC subjects for every namespace in the cluster.
+	// Admins may still list namespaces in targetNamespaces for SCC subjects only,
+	// or manage SCC bindings out of band.
+	if mode == iprewritev1alpha1.TargetNamespaceModeAll && len(cfg.Spec.TargetNamespaces) == 0 {
+		logger.Info("targetNamespaceMode=All with empty targetNamespaces; skipping SCC subject auto-bind (manage SCC out of band or list NS for bindings only)")
+		return ctrl.Result{}, nil
+	}
+
 	namespaces := cfg.Spec.TargetNamespaces
 	if len(namespaces) == 0 {
-		logger.Info("No targetNamespaces configured")
+		logger.Info("No targetNamespaces configured for SCC bindings")
 		return ctrl.Result{}, nil
 	}
 

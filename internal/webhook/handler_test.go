@@ -33,10 +33,16 @@ func testScheme(t *testing.T) *runtime.Scheme {
 
 func fakeClientWithTargetNS(t *testing.T, namespaces ...string) client.Client {
 	t.Helper()
+	return fakeClientWithModeAndNS(t, "", namespaces...)
+}
+
+func fakeClientWithModeAndNS(t *testing.T, mode string, namespaces ...string) client.Client {
+	t.Helper()
 	cfg := &iprewritev1alpha1.IPRewriteConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
 		Spec: iprewritev1alpha1.IPRewriteConfigSpec{
-			TargetNamespaces: namespaces,
+			TargetNamespaceMode: mode,
+			TargetNamespaces:    namespaces,
 		},
 	}
 	return fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cfg).Build()
@@ -206,7 +212,9 @@ func TestPhase0aGAScopeMatrix(t *testing.T) {
 	type tc struct {
 		name        string
 		podNS       string
+		mode        string
 		targetNS    []string
+		emptyList   bool // explicit empty AllowList
 		annotations map[string]string
 		wantInject  bool
 	}
@@ -224,24 +232,38 @@ func TestPhase0aGAScopeMatrix(t *testing.T) {
 			wantInject: false,
 		},
 		{
-			name:       "in-scope but empty targetNamespaces list skips",
+			name:       "AllowList empty targetNamespaces list skips",
 			podNS:      "vm-net-demo",
-			targetNS:   nil,
+			emptyList:  true,
 			wantInject: false,
 		},
 		{
-			name:     "in-scope enabled without *-ip skips (label-only ≠ rewrite)",
-			podNS:    "vm-net-demo",
-			targetNS: []string{"vm-net-demo"},
+			name:        "in-scope enabled without *-ip skips (label-only ≠ rewrite)",
+			podNS:       "vm-net-demo",
+			targetNS:    []string{"vm-net-demo"},
 			annotations: map[string]string{
 				// no *-ip / dns
 			},
 			wantInject: false,
 		},
 		{
-			name:     "multi targetNS includes pod NS",
-			podNS:    "team-b",
-			targetNS: []string{"team-a", "team-b"},
+			name:       "multi targetNS includes pod NS",
+			podNS:      "team-b",
+			targetNS:   []string{"team-a", "team-b"},
+			wantInject: true,
+		},
+		{
+			name:       "mode All injects outside former allow-list",
+			podNS:      "foreign-ns",
+			mode:       iprewritev1alpha1.TargetNamespaceModeAll,
+			targetNS:   []string{"vm-net-demo"},
+			wantInject: true,
+		},
+		{
+			name:       "mode All with empty list still injects",
+			podNS:      "anywhere",
+			mode:       iprewritev1alpha1.TargetNamespaceModeAll,
+			emptyList:  true,
 			wantInject: true,
 		},
 	}
@@ -257,14 +279,11 @@ func TestPhase0aGAScopeMatrix(t *testing.T) {
 				t.Fatal(err)
 			}
 			var cl client.Client
-			if c.targetNS == nil {
-				cfg := &iprewritev1alpha1.IPRewriteConfig{
-					ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
-					Spec:       iprewritev1alpha1.IPRewriteConfigSpec{TargetNamespaces: []string{}},
-				}
-				cl = fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cfg).Build()
-			} else {
-				cl = fakeClientWithTargetNS(t, c.targetNS...)
+			switch {
+			case c.emptyList:
+				cl = fakeClientWithModeAndNS(t, c.mode /* may be "" → AllowList */)
+			default:
+				cl = fakeClientWithModeAndNS(t, c.mode, c.targetNS...)
 			}
 			h := &Handler{Client: cl, InitContainerImage: "init:dev", RequestKVMDevice: true}
 			resp := h.Handle(context.Background(), admission.Request{

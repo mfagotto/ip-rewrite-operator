@@ -97,7 +97,7 @@ Publishing bundle/catalog images is a **maintainer** task: [olm.md](olm.md).
 
 | Role | Owns | Responsibility |
 |------|------|----------------|
-| **Platform / cluster admin** | `IPRewriteConfig` (`targetNamespaces`, init image, SCC, webhook policy) | Decides *where* rewrite is allowed and how the operator runs |
+| **Platform / cluster admin** | `IPRewriteConfig` (`targetNamespaceMode`, `targetNamespaces`, init image, SCC, webhook policy) | Decides *where* rewrite is allowed and how the operator runs |
 | **App / VM owner** (or GitOps for that namespace) | VM template **label** + IP/DNS **annotations** | Decides *which* VMs rewrite and *what* address/DNS they get |
 
 Listing a namespace on `IPRewriteConfig` does **not** enable rewrite for every VM there. Each VM must still opt in.
@@ -110,8 +110,9 @@ kind: IPRewriteConfig
 metadata:
   name: cluster
 spec:
+  targetNamespaceMode: AllowList  # or All (any NS; VM must still set enabled=true)
   targetNamespaces:
-    - my-vms                    # namespaces where init inject + applied stamping are allowed
+    - my-vms                    # allow-list when mode=AllowList; also used for SCC subject bindings
   virtLauncherServiceAccountNames:
     - default
   initContainerImage: quay.io/mfagotto/ip-rewrite-operator:init-0.2.0
@@ -153,7 +154,7 @@ Put labels and annotations on **`spec.template.metadata`** so KubeVirt copies th
 
 Copy-paste fragments: [examples/vm-snippet.yaml](../examples/vm-snippet.yaml).
 
-**Two gates:** (1) VM namespace ∈ `targetNamespaces`, and (2) template label `enabled=true`.  
+**Two gates:** (1) namespace allowed by `targetNamespaceMode` / `targetNamespaces`, and (2) template label `enabled=true`.  
 **The label is the per-VM opt-in** — IP annotations alone do not inject.  
 **Label alone is not a rewrite** — without at least one `*-ip` annotation, the webhook admits the pod unmodified and the disk is untouched.
 
@@ -161,7 +162,9 @@ Copy-paste fragments: [examples/vm-snippet.yaml](../examples/vm-snippet.yaml).
 
 | Situation | Result |
 |-----------|--------|
-| Namespace **not** in `targetNamespaces` (even if `enabled=true`) | No init inject (0.2.1+) |
+| Mode **AllowList**, NS **not** in `targetNamespaces` (even if `enabled=true`) | No init inject (0.2.1+) |
+| Mode **AllowList**, empty `targetNamespaces` | No inject (deny all) |
+| Mode **All**, any NS + `enabled=true` + `*-ip` | Inject allowed (SCC auto-bind still uses listed NS only — see Limitations) |
 | Namespace allowed, **no** `enabled=true` | Webhook not invoked; no rewrite |
 | `enabled=true`, **no** `*-ip` | No inject; guest network unchanged |
 | `enabled` + IPs, `applied` matches desired fingerprint | No inject (noop restart) |
@@ -236,7 +239,7 @@ Edit `iprewrite.reip.io/<iface>-ip` and/or `dns` on the template. The fingerprin
 - PVC-backed disks only; live migration pods are skipped
 - Webhook failure policy is `Ignore` (fail-open if the webhook is unavailable)
 - Guests: RHEL and Windows only (not CentOS Stream)
-- **Namespace scope:** `spec.targetNamespaces` gates **both** init injection and `applied` stamping. Pods outside that list are admitted unmodified even if `enabled=true`. If the config cannot be read, the webhook fail-opens (no inject). *(0.2.0 did not enforce NS on inject; fixed in 0.2.1.)*
+- **Namespace scope:** `spec.targetNamespaceMode` is **AllowList** (default) or **All**. AllowList uses `targetNamespaces` for inject + `applied` stamping (empty list = deny all). **All** allows any namespace when the VM opts in; the operator does **not** auto-grant SCC use in every namespace — list NS under `targetNamespaces` for SCC subjects, or manage SCC out of band. If the config cannot be read, the webhook fail-opens (no inject).
 - **NIC identity:** selection uses the guest-oriented `<iface>` in the annotation key (exact match on Linux; logical name on single-NIC Windows). Prefer confirming the Linux device name on each image.
 
 ---
@@ -245,11 +248,11 @@ Edit `iprewrite.reip.io/<iface>-ip` and/or `dns` on the template. The fingerprin
 
 | Symptom | What to check |
 |---------|----------------|
-| No init injected | Label `iprewrite.reip.io/enabled=true` on **template** labels; VM namespace in `targetNamespaces`; webhook CA bundle present; `applied` does not already match the current IP/DNS |
-| Init runs in an unexpected namespace | Confirm `IPRewriteConfig.spec.targetNamespaces`; only listed namespaces receive inject |
+| No init injected | Label `iprewrite.reip.io/enabled=true` on **template** labels; NS allowed (`AllowList` membership or mode `All`); webhook CA bundle present; `applied` does not already match the current IP/DNS |
+| Init runs in an unexpected namespace | Confirm `targetNamespaceMode` / `targetNamespaces`; under AllowList only listed NS receive inject |
 | Linux rewrite fails / interface not found | `<iface>` must match the guest NIC (`enp1s0` vs `eth0` on RHEL 10 is a common mistake) |
 | Init fails OS detection | Supported guest OS; root PVC mounted into the init; image tag `init-0.2.0` |
-| `applied` never stamped | Guest agent connected; expected IPv4 visible to the agent; VM namespace listed in `targetNamespaces`; label still `enabled=true` |
+| `applied` never stamped | Guest agent connected; expected IPv4 visible to the agent; NS allowed by mode/list; label still `enabled=true` |
 | IP does not stick after boot | CloudInit `networkData` (or similar) overriding the offline config — remove conflicting guest network cloud-init |
 | Windows shows Install Windows / “unexpected restart” | Disk left mid-Setup from a short verify boot. Re-clone from a finished golden image or snapshot |
 | Image pull errors from Quay | Node can reach `quay.io`; if using a private mirror/repo, pull secret + `imagePullSecrets` on the operator SA/Deployment |

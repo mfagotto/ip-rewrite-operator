@@ -3,6 +3,8 @@ kind: IPRewriteConfig
 metadata:
   name: cluster
 spec:
+  # AllowList (default): only listed namespaces. All: any NS when VM has enabled=true.
+  targetNamespaceMode: AllowList
   targetNamespaces:
     - my-vms
   virtLauncherServiceAccountNames:

@@ -94,7 +94,7 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 		ns = pod.Namespace
 	}
 	if !h.namespaceTargeted(ctx, ns) {
-		logger.Info("Namespace not in IPRewriteConfig.targetNamespaces, skipping injection",
+		logger.Info("Namespace not allowed by IPRewriteConfig (targetNamespaceMode/targetNamespaces), skipping injection",
 			"namespace", ns)
 		return admission.Allowed("")
 	}
@@ -175,9 +175,10 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
 }
 
-// namespaceTargeted reports whether ns is listed in any IPRewriteConfig.targetNamespaces.
-// If the config cannot be read, returns false (admit unmodified — fail-open for the pod,
-// conservative for rewrite). Matches VMApplied gating.
+// namespaceTargeted reports whether ns is allowed by IPRewriteConfig
+// (AllowList membership or mode All). If the config cannot be read, returns
+// false (admit unmodified — fail-open for the pod, conservative for rewrite).
+// Matches VMApplied gating.
 func (h *Handler) namespaceTargeted(ctx context.Context, ns string) bool {
 	if ns == "" || h.Client == nil {
 		return false
@@ -188,22 +189,15 @@ func (h *Handler) namespaceTargeted(ctx context.Context, ns string) bool {
 		return false
 	}
 	for i := range list.Items {
-		for _, t := range list.Items[i].Spec.TargetNamespaces {
-			if t == ns {
-				return true
-			}
+		if list.Items[i].Spec.NamespaceAllowed(ns) {
+			return true
 		}
 	}
 	cfg := &iprewritev1alpha1.IPRewriteConfig{}
 	if err := h.Client.Get(ctx, types.NamespacedName{Name: ipConfigName}, cfg); err != nil {
 		return false
 	}
-	for _, t := range cfg.Spec.TargetNamespaces {
-		if t == ns {
-			return true
-		}
-	}
-	return false
+	return cfg.Spec.NamespaceAllowed(ns)
 }
 
 func annotationsToEnvVars(annotations map[string]string) []corev1.EnvVar {
