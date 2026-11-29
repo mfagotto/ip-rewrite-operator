@@ -75,7 +75,7 @@ flowchart LR
 
 | Piece | Role |
 |-------|------|
-| Mutating webhook (`internal/webhook`) | On Pod CREATE with `enabled=true`: skip if NS ∉ `targetNamespaces`, migration, or matching `applied`; otherwise inject `ip-rewrite` init with disk mounts and env |
+| Mutating webhook (`internal/webhook`) | On Pod CREATE with `enabled=true`: skip if NS not allowed (`AllowList`/`All`), migration, or matching `applied`; otherwise inject `ip-rewrite` init with disk mounts and env |
 | Init image (`images/init`) | libguestfs direct backend: OS detect → RHEL (Augeas) or Windows (`virt-windows-ip-rewrite` / hivex) |
 | VMApplied controller (`internal/controller`) | When guest agent shows expected IPv4, patch template `applied` fingerprint |
 | `IPRewriteConfig` | Cluster config: init image, SCC, `targetNamespaceMode` + `targetNamespaces` (gates **init inject** and **applied** stamping; see user guide) |

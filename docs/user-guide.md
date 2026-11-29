@@ -91,7 +91,7 @@ Publishing bundle/catalog images is a **maintainer** task: [olm.md](olm.md).
 
 ## 4. Cluster configuration
 
-**Admin contract (one sentence):** The operator may act only in namespaces listed on `IPRewriteConfig`; a VM is rewritten only if its pod template has `iprewrite.reip.io/enabled=true` and at least one `iprewrite.reip.io/*-ip` (optional `dns`); unchanged IPs skip rewrite when `applied` matches.
+**Admin contract (one sentence):** The operator may act only where `targetNamespaceMode` / `targetNamespaces` allow; a VM is rewritten only if its pod template has `iprewrite.reip.io/enabled=true` and at least one `iprewrite.reip.io/*-ip` (optional `dns`); unchanged IPs skip rewrite when `applied` matches.
 
 ### Who owns what
 

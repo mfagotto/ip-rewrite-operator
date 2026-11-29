@@ -19,9 +19,9 @@
 | Out-of-NS under AllowList still no inject | **PASS** (unit) |
 | Foreign NS under mode All injects | **PASS** (unit) |
 
-## Cluster functional (2026-11-28)
+## Cluster functional
 
-Manager image: `quay.io/mfagotto/ip-rewrite-operator:0.2.1` (rolled out). Probe VM: `reip-scope-out/scope-vm-out-ns` (NS not in allow-list).
+Manager image tag: `0.2.1` (rolled out). Probe: enabled VM in a namespace **not** on the allow-list.
 
 | Check | Result |
 |-------|--------|
@@ -29,4 +29,4 @@ Manager image: `quay.io/mfagotto/ip-rewrite-operator:0.2.1` (rolled out). Probe 
 | Mode All + same VM → **`ip-rewrite` injected** | **PASS** |
 | Restored `targetNamespaceMode: AllowList` after test | **PASS** |
 
-Artifacts: `results/beta-0.2.1/targetnamespacemode-*/` (gitignored).
+Raw lab dumps stay under gitignored `results/` (not committed).
