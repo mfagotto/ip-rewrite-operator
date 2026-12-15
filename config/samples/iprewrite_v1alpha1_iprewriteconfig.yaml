@@ -1,3 +1,5 @@
+# Default sample: AllowList (safe for `oc apply -f` this file).
+# For all-namespaces mode, see the commented alternative at the bottom.
 apiVersion: iprewrite.reip.io/v1alpha1
 kind: IPRewriteConfig
 metadata:
@@ -9,8 +11,26 @@ spec:
     - my-vms
   virtLauncherServiceAccountNames:
     - default
-  initContainerImage: quay.io/mfagotto/ip-rewrite-operator:init-0.2.0
+  initContainerImage: quay.io/mfagotto/ip-rewrite-operator:init-0.2.1
   initContainerPullPolicy: IfNotPresent
   requestKVMDevice: true
   manageSCC: true
   webhookFailurePolicy: Ignore
+
+# --- Alternative: all namespaces -----------------------------------------------
+# apiVersion: iprewrite.reip.io/v1alpha1
+# kind: IPRewriteConfig
+# metadata:
+#   name: cluster
+# spec:
+#   targetNamespaceMode: All
+#   # Optional — SCC use bindings only (not inject gating when mode=All):
+#   # targetNamespaces:
+#   #   - my-vms
+#   virtLauncherServiceAccountNames:
+#     - default
+#   initContainerImage: quay.io/mfagotto/ip-rewrite-operator:init-0.2.1
+#   initContainerPullPolicy: IfNotPresent
+#   requestKVMDevice: true
+#   manageSCC: true
+#   webhookFailurePolicy: Ignore

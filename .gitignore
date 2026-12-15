@@ -43,6 +43,8 @@ registry-auth*
 # Go module / build caches used by local scripts
 .gopath/
 .gocache/
+**/__pycache__/
+*.pyc
 
 # Run artifacts (e2e dumps, oc get output, VA logs — may contain cluster details)
 results/

@@ -10,11 +10,22 @@ guestfs sends length-prefixed binary, which is required for REG_DWORD
 and UTF-16LE REG_MULTI_SZ / REG_SZ values.
 
 Required environment (set by windows-handler.sh / entrypoint):
-  REWRITE_DISK, REWRITE_IFACE_COUNT, REWRITE_IFACE_N, REWRITE_IP_N,
-  REWRITE_PREFIX_N, REWRITE_GATEWAY_N, REWRITE_DNS (optional)
+  REWRITE_DISK, REWRITE_IFACE_COUNT, REWRITE_IFACE_N,
+  REWRITE_MODE_N (dhcp|static; default static),
+  REWRITE_IP_N / REWRITE_PREFIX_N / REWRITE_GATEWAY_N (required for static),
+  REWRITE_MAC_N (optional), REWRITE_DNS (optional),
+  REWRITE_KV_INTERFACE_N (optional; logging only)
 Optional (from virt-inspector):
   REWRITE_WIN_ROOT, REWRITE_WIN_SYSTEMROOT, REWRITE_WIN_CONTROLSET,
   REWRITE_WIN_SYSTEM_HIVE
+
+MAC matching (best-effort):
+  Permanent hardware MACs are generally not stored in the SYSTEM hive under
+  the Tcpip Interfaces tree. When present, an administratively set
+  NetworkAddress under Control\\Class\\{4D36E972-...} (linked via
+  NetCfgInstanceId) is used. If no MAC is readable, matching falls back to
+  the existing single-NIC / subnet / first-real-adapter heuristics; EnableDHCP
+  is still set according to REWRITE_MODE_N.
 """
 
 from __future__ import annotations
@@ -263,6 +274,22 @@ def normalize_guid(guid: str) -> str:
     return (guid or "").strip().lower()
 
 
+def normalize_mac(mac: str) -> str:
+    """Lowercase MAC; strip common separators for comparison keys."""
+    cleaned = (mac or "").strip().lower()
+    for sep in (":", "-", "."):
+        cleaned = cleaned.replace(sep, "")
+    return cleaned
+
+
+def format_mac_display(mac: str) -> str:
+    """Normalize to aa:bb:cc:dd:ee:ff when 12 hex digits; else lowercase as-is."""
+    key = normalize_mac(mac)
+    if len(key) == 12 and all(c in "0123456789abcdef" for c in key):
+        return ":".join(key[i : i + 2] for i in range(0, 12, 2))
+    return (mac or "").strip().lower()
+
+
 def load_connection_names(g, cs_node: int) -> dict[str, str]:
     """Map Tcpip interface GUID → Connection\\Name (e.g. Ethernet, Loopback…)."""
     names: dict[str, str] = {}
@@ -287,6 +314,54 @@ def load_connection_names(g, cs_node: int) -> dict[str, str]:
     except RuntimeError as err:
         log_warn(f"Could not read Control\\Network connection names: {err}")
     return names
+
+
+def load_adapter_macs(g, cs_node: int) -> dict[str, str]:
+    """Best-effort map Tcpip GUID → MAC from Control\\Class NetworkAddress.
+
+    Permanent hardware MAC is usually absent from the SYSTEM hive. Only an
+    administratively overridden NetworkAddress (linked via NetCfgInstanceId)
+    is typically readable here.
+    """
+    macs: dict[str, str] = {}
+    class_guid = "{4d36e972-e325-11ce-bfc1-08002be10318}"
+    try:
+        class_root = node_child(g, node_child(g, cs_node, "Control"), "Class")
+        net_class = g.hivex_node_get_child(class_root, class_guid)
+        if not net_class:
+            net_class = g.hivex_node_get_child(class_root, class_guid.upper())
+        if not net_class:
+            log_info(
+                "No Control\\Class network adapter keys — MAC matching unavailable "
+                "(permanent MAC is rarely stored in the SYSTEM hive)"
+            )
+            return macs
+        for handle in node_handles(g.hivex_node_children(net_class)):
+            name = (g.hivex_node_name(handle) or "").strip()
+            # Instance keys are typically 0000, 0001, ...
+            if not name.isdigit():
+                continue
+            vh_guid = g.hivex_node_get_value(handle, "NetCfgInstanceId")
+            if not vh_guid:
+                continue
+            guid = normalize_guid(utf8_from_value(g, vh_guid))
+            if not (guid.startswith("{") and guid.endswith("}")):
+                continue
+            vh_mac = g.hivex_node_get_value(handle, "NetworkAddress")
+            if not vh_mac:
+                continue
+            raw_mac = utf8_from_value(g, vh_mac)
+            if raw_mac:
+                macs[guid] = format_mac_display(raw_mac)
+                log_info(f"  Adapter MAC (NetworkAddress) {guid}: {macs[guid]}")
+        if not macs:
+            log_info(
+                "No NetworkAddress values found under Control\\Class — "
+                "MAC targeting will fall back to name/subnet heuristics"
+            )
+    except RuntimeError as err:
+        log_warn(f"Could not read adapter MAC (NetworkAddress): {err}")
+    return macs
 
 
 def is_pseudo_adapter(guid: str, connection_name: str) -> bool:
@@ -435,6 +510,11 @@ def rewrite_windows_disk() -> None:
         for guid, cname in sorted(connection_names.items()):
             log_info(f"  Connection name {guid}: {cname or '(empty)'}")
 
+        adapter_macs = load_adapter_macs(g, cs_node)
+        mac_to_guid: dict[str, str] = {}
+        for guid, mac in adapter_macs.items():
+            mac_to_guid[normalize_mac(mac)] = guid
+
         all_guids = sorted(guid_list)
         real_guids = [
             guid
@@ -474,18 +554,60 @@ def rewrite_windows_disk() -> None:
         iface_to_guid: dict[int, str] = {}
         for i in range(iface_count):
             iface = os.environ[f"REWRITE_IFACE_{i}"]
-            target_ip = os.environ[f"REWRITE_IP_{i}"]
-            target_prefix = int(os.environ[f"REWRITE_PREFIX_{i}"])
-            target_gw = os.environ[f"REWRITE_GATEWAY_{i}"]
-            target_mask = prefix_to_mask(target_prefix)
-            target_network = ip_to_network(target_ip, target_mask)
-            log_info(
-                f"Matching interface {i} ({iface}): "
-                f"target={target_ip}/{target_prefix} gw={target_gw} network={target_network}"
-            )
+            mode = (os.environ.get(f"REWRITE_MODE_{i}") or "static").strip().lower()
+            target_mac = (os.environ.get(f"REWRITE_MAC_{i}") or "").strip()
+            kv_iface = (os.environ.get(f"REWRITE_KV_INTERFACE_{i}") or "").strip()
+            target_ip = (os.environ.get(f"REWRITE_IP_{i}") or "").strip()
+            target_prefix_raw = (os.environ.get(f"REWRITE_PREFIX_{i}") or "").strip()
+            target_gw = (os.environ.get(f"REWRITE_GATEWAY_{i}") or "").strip()
+
+            if mode not in ("static", "dhcp"):
+                raise RuntimeError(f"Invalid REWRITE_MODE_{i}='{mode}': must be dhcp or static")
+            if mode == "static":
+                if not target_ip or not target_prefix_raw or not target_gw:
+                    raise RuntimeError(
+                        f"Static mode requires REWRITE_IP_{i}, REWRITE_PREFIX_{i}, REWRITE_GATEWAY_{i}"
+                    )
+                target_prefix = int(target_prefix_raw)
+                target_mask = prefix_to_mask(target_prefix)
+                target_network = ip_to_network(target_ip, target_mask)
+            else:
+                target_prefix = 0
+                target_mask = ""
+                target_network = ""
+
+            log_parts = [f"Matching interface {i} ({iface}): mode={mode}"]
+            if kv_iface:
+                log_parts.append(f"kv_iface={kv_iface}")
+            if target_mac:
+                log_parts.append(f"mac={format_mac_display(target_mac)}")
+            if mode == "static":
+                log_parts.append(
+                    f"target={target_ip}/{target_prefix} gw={target_gw} network={target_network}"
+                )
+            log_info(" ".join(log_parts))
 
             matched = ""
-            if iface_count == 1:
+
+            # Prefer MAC match when set and readable from hive
+            if target_mac:
+                mac_key = normalize_mac(target_mac)
+                guid_by_mac = mac_to_guid.get(mac_key, "")
+                if guid_by_mac and guid_by_mac in real_guids and guid_by_mac not in assigned:
+                    matched = guid_by_mac
+                    log_info(f"  MAC match: {matched} ({format_mac_display(target_mac)})")
+                elif guid_by_mac and guid_by_mac in assigned:
+                    log_warn(
+                        f"  MAC {format_mac_display(target_mac)} already assigned — "
+                        "falling back to heuristics"
+                    )
+                else:
+                    log_warn(
+                        f"  MAC {format_mac_display(target_mac)} not found in hive "
+                        "(NetworkAddress) — falling back to heuristics"
+                    )
+
+            if not matched and iface_count == 1:
                 matched = pick_real_adapter(
                     real_guids, static_real, adapter_dhcp, adapter_ip, connection_names
                 )
@@ -494,18 +616,22 @@ def rewrite_windows_disk() -> None:
                     f"  Single-NIC match: {matched}"
                     + (f" ({cname})" if cname else "")
                 )
-            else:
-                for guid in real_guids:
-                    if guid in assigned:
-                        continue
-                    existing_ip = adapter_ip.get(guid) or ""
-                    existing_mask = adapter_mask.get(guid) or ""
-                    if not existing_ip or existing_ip == "0.0.0.0" or not existing_mask:
-                        continue
-                    if ip_to_network(existing_ip, existing_mask) == target_network:
-                        matched = guid
-                        log_info(f"  Subnet match: {guid} (existing {existing_ip}/{existing_mask})")
-                        break
+            elif not matched:
+                # Subnet match only for static (needs target network)
+                if mode == "static" and target_network:
+                    for guid in real_guids:
+                        if guid in assigned:
+                            continue
+                        existing_ip = adapter_ip.get(guid) or ""
+                        existing_mask = adapter_mask.get(guid) or ""
+                        if not existing_ip or existing_ip == "0.0.0.0" or not existing_mask:
+                            continue
+                        if ip_to_network(existing_ip, existing_mask) == target_network:
+                            matched = guid
+                            log_info(
+                                f"  Subnet match: {guid} (existing {existing_ip}/{existing_mask})"
+                            )
+                            break
                 if not matched:
                     for guid in real_guids:
                         if guid not in assigned:
@@ -519,27 +645,51 @@ def rewrite_windows_disk() -> None:
             assigned.add(matched)
 
         dns = os.environ.get("REWRITE_DNS") or ""
+        empty_multisz = b"\x00\x00"
         for i in range(iface_count):
-            target_ip = os.environ[f"REWRITE_IP_{i}"]
-            target_prefix = int(os.environ[f"REWRITE_PREFIX_{i}"])
-            target_gw = os.environ[f"REWRITE_GATEWAY_{i}"]
+            mode = (os.environ.get(f"REWRITE_MODE_{i}") or "static").strip().lower()
             target_iface = os.environ[f"REWRITE_IFACE_{i}"]
             guid = iface_to_guid[i]
             node = adapter_node[guid]
-            target_mask = prefix_to_mask(target_prefix)
             cname = connection_names.get(guid, "")
-            log_info(
-                f"Writing {target_iface} → {guid}"
-                + (f" ({cname})" if cname else "")
-                + f": ip={target_ip} mask={target_mask} gw={target_gw}"
-            )
-            g.hivex_node_set_value(node, "EnableDHCP", HIVEX_DWORD, dword_le(0))
-            g.hivex_node_set_value(node, "IPAddress", HIVEX_MULTI_SZ, utf16le_multisz(target_ip))
-            g.hivex_node_set_value(node, "SubnetMask", HIVEX_MULTI_SZ, utf16le_multisz(target_mask))
-            g.hivex_node_set_value(node, "DefaultGateway", HIVEX_MULTI_SZ, utf16le_multisz(target_gw))
-            if dns:
-                log_info(f"Writing DNS on {target_iface}: {dns}")
-                g.hivex_node_set_value(node, "NameServer", HIVEX_SZ, utf16le_sz(dns))
+
+            if mode == "dhcp":
+                log_info(
+                    f"Writing {target_iface} → {guid}"
+                    + (f" ({cname})" if cname else "")
+                    + ": EnableDHCP=1 (clear static MULTI_SZ)"
+                )
+                g.hivex_node_set_value(node, "EnableDHCP", HIVEX_DWORD, dword_le(1))
+                g.hivex_node_set_value(node, "IPAddress", HIVEX_MULTI_SZ, empty_multisz)
+                g.hivex_node_set_value(node, "SubnetMask", HIVEX_MULTI_SZ, empty_multisz)
+                g.hivex_node_set_value(node, "DefaultGateway", HIVEX_MULTI_SZ, empty_multisz)
+                if dns:
+                    log_info(f"Writing DNS on {target_iface}: {dns}")
+                    g.hivex_node_set_value(node, "NameServer", HIVEX_SZ, utf16le_sz(dns))
+                else:
+                    # Clear static NameServer so DHCP can supply DNS
+                    g.hivex_node_set_value(node, "NameServer", HIVEX_SZ, utf16le_sz(""))
+            else:
+                target_ip = os.environ[f"REWRITE_IP_{i}"]
+                target_prefix = int(os.environ[f"REWRITE_PREFIX_{i}"])
+                target_gw = os.environ[f"REWRITE_GATEWAY_{i}"]
+                target_mask = prefix_to_mask(target_prefix)
+                log_info(
+                    f"Writing {target_iface} → {guid}"
+                    + (f" ({cname})" if cname else "")
+                    + f": ip={target_ip} mask={target_mask} gw={target_gw}"
+                )
+                g.hivex_node_set_value(node, "EnableDHCP", HIVEX_DWORD, dword_le(0))
+                g.hivex_node_set_value(node, "IPAddress", HIVEX_MULTI_SZ, utf16le_multisz(target_ip))
+                g.hivex_node_set_value(
+                    node, "SubnetMask", HIVEX_MULTI_SZ, utf16le_multisz(target_mask)
+                )
+                g.hivex_node_set_value(
+                    node, "DefaultGateway", HIVEX_MULTI_SZ, utf16le_multisz(target_gw)
+                )
+                if dns:
+                    log_info(f"Writing DNS on {target_iface}: {dns}")
+                    g.hivex_node_set_value(node, "NameServer", HIVEX_SZ, utf16le_sz(dns))
 
         hive_new = f"{hive_path}.soteria-new"
         log_info(f"Committing hive in place via {hive_new}")
@@ -569,11 +719,17 @@ def rewrite_windows_disk() -> None:
         g.sync()
         log_info("Windows IP rewrite committed on disk (no hive download/upload)")
         for i in range(iface_count):
-            log_info(
-                f"  {os.environ[f'REWRITE_IFACE_{i}']} → {iface_to_guid[i]}: "
-                f"{os.environ[f'REWRITE_IP_{i}']}/{os.environ[f'REWRITE_PREFIX_{i}']} "
-                f"gw={os.environ[f'REWRITE_GATEWAY_{i}']}"
-            )
+            mode = (os.environ.get(f"REWRITE_MODE_{i}") or "static").strip().lower()
+            if mode == "dhcp":
+                log_info(
+                    f"  {os.environ[f'REWRITE_IFACE_{i}']} → {iface_to_guid[i]}: dhcp"
+                )
+            else:
+                log_info(
+                    f"  {os.environ[f'REWRITE_IFACE_{i}']} → {iface_to_guid[i]}: "
+                    f"{os.environ[f'REWRITE_IP_{i}']}/{os.environ[f'REWRITE_PREFIX_{i}']} "
+                    f"gw={os.environ[f'REWRITE_GATEWAY_{i}']}"
+                )
         if dns:
             log_info(f"  DNS: {dns}")
     finally:

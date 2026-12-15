@@ -2,12 +2,16 @@
 #
 # Windows IP Rewrite Handler
 #
-# Rewrites static IP configuration in the Windows registry SYSTEM hive
-# for Windows Server 2016/2019/2022/2025 and Windows 11 guest VMs.
+# Rewrites IP configuration in the Windows registry SYSTEM hive for
+# Windows Server 2016/2019/2022/2025 and Windows 11 guest VMs.
+#
+# Supports mode=static (set IP/mask/gateway) and mode=dhcp (EnableDHCP=1,
+# clear static MULTI_SZ fields). Optional REWRITE_MAC_N prefers adapter
+# match when a MAC is readable from the hive (best-effort).
 #
 # The hive is edited in place inside a single libguestfs session
-# (build/ip-rewrite/scripts/virt-windows-ip-rewrite). The hive is never
-# downloaded to or uploaded from the container.
+# (virt-windows-ip-rewrite). The hive is never downloaded to or uploaded
+# from the container.
 #
 # Called by entrypoint.sh via 'source'. Configuration is in REWRITE_* env
 # vars. Use `return` (not `exit`) because this file is sourced.
@@ -29,13 +33,30 @@ if [[ "${REWRITE_IFACE_COUNT}" -lt 1 ]]; then
 fi
 
 for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
-    for suffix in IFACE IP PREFIX GATEWAY; do
-        varname="REWRITE_${suffix}_${i}"
-        if [[ -z "${!varname:-}" ]]; then
-            log_error "Required environment variable not set: ${varname}"
-            return 1
-        fi
-    done
+    iface_var="REWRITE_IFACE_${i}"
+    mode_var="REWRITE_MODE_${i}"
+
+    if [[ -z "${!iface_var:-}" ]]; then
+        log_error "Required environment variable not set: ${iface_var}"
+        return 1
+    fi
+
+    mode="${!mode_var:-static}"
+    if [[ "${mode}" != "static" && "${mode}" != "dhcp" ]]; then
+        log_error "Invalid ${mode_var}='${mode}': must be dhcp or static"
+        return 1
+    fi
+
+    # mode=dhcp: IP/PREFIX/GATEWAY not required
+    if [[ "${mode}" == "static" ]]; then
+        for suffix in IP PREFIX GATEWAY; do
+            varname="REWRITE_${suffix}_${i}"
+            if [[ -z "${!varname:-}" ]]; then
+                log_error "Required environment variable not set: ${varname}"
+                return 1
+            fi
+        done
+    fi
 done
 
 _WIN_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

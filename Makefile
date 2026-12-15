@@ -1,6 +1,11 @@
-IMG ?= quay.io/mfagotto/ip-rewrite-operator:0.2.0
-INIT_IMG ?= quay.io/mfagotto/ip-rewrite-operator:init-0.2.0
-BUNDLE_IMG ?= quay.io/mfagotto/ip-rewrite-operator:bundle-0.2.0
+# Image refs: segregated bundle/catalog repos by default (override if needed).
+QUAY_ORG ?= mfagotto
+VERSION ?= 0.2.1
+QUAY_BASE ?= quay.io/$(QUAY_ORG)
+IMG ?= $(QUAY_BASE)/ip-rewrite-operator:$(VERSION)
+INIT_IMG ?= $(QUAY_BASE)/ip-rewrite-operator:init-$(VERSION)
+BUNDLE_IMG ?= $(QUAY_BASE)/ip-rewrite-operator-bundle:$(VERSION)
+CATALOG_IMG ?= $(QUAY_BASE)/ip-rewrite-operator-catalog:$(VERSION)
 OPERATOR_SDK ?= ./bin/operator-sdk
 OPERATOR_SDK_VERSION ?= v1.41.1
 
@@ -14,6 +19,7 @@ build:
 .PHONY: test
 test:
 	go test ./... -count=1
+	./images/init/test/test-parse-env.sh
 
 .PHONY: fmt
 fmt:
@@ -60,6 +66,13 @@ bundle-validate: operator-sdk
 .PHONY: bundle-build
 bundle-build:
 	podman build -t $(BUNDLE_IMG) -f bundle.Dockerfile .
+
+.PHONY: print-images
+print-images:
+	@echo "IMG=$(IMG)"
+	@echo "INIT_IMG=$(INIT_IMG)"
+	@echo "BUNDLE_IMG=$(BUNDLE_IMG)"
+	@echo "CATALOG_IMG=$(CATALOG_IMG)"
 
 .PHONY: cluster-validate
 cluster-validate:

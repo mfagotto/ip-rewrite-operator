@@ -2,12 +2,12 @@
 
 Rewrite static guest IPv4 (and optional DNS) on OpenShift Virtualization VMs **before the guest boots**. A mutating webhook injects a libguestfs init container that edits the root disk offline. This is **not** CloudInit-based reIP.
 
-**Version:** 0.2.0 (pre-production beta)
+**Version:** 0.2.1 (beta)
 
 | | |
 |---|---|
-| Operator image | `quay.io/mfagotto/ip-rewrite-operator:0.2.0` |
-| Init image | `quay.io/mfagotto/ip-rewrite-operator:init-0.2.0` |
+| Operator image | `quay.io/mfagotto/ip-rewrite-operator:0.2.1` |
+| Init image | `quay.io/mfagotto/ip-rewrite-operator:init-0.2.1` |
 | API group | `iprewrite.reip.io` |
 
 Example fragments: [examples/vm-snippet.yaml](../examples/vm-snippet.yaml) (Linux and Windows).  
@@ -76,22 +76,17 @@ Use this path when you want the operator under **Operators → Installed Operato
    oc -n ip-rewrite-operator get csv
    ```
 
-4. Complete OpenShift wiring that is outside the OLM bundle (SCC, sample config, webhook cert path):
-
-   ```bash
-   ./hack/olm-post-install.sh
-   ```
+4. Apply an `IPRewriteConfig` (console **Create instance**, or e.g. `oc apply -f config/samples/iprewrite_v1alpha1_iprewriteconfig.yaml` and edit `targetNamespaces`). With `manageSCC: true`, the operator creates/reconciles the SCC — no post-install script.
 
 5. In the console: **Installed Operators** → **IP Rewrite Operator**.
 
-Step-by-step OLM checklist: [hand-install-0.2.0.md](hand-install-0.2.0.md).  
 Publishing bundle/catalog images is a **maintainer** task: [olm.md](olm.md).
 
 ---
 
 ## 4. Cluster configuration
 
-**Admin contract (one sentence):** The operator may act only where `targetNamespaceMode` / `targetNamespaces` allow; a VM is rewritten only if its pod template has `iprewrite.reip.io/enabled=true` and at least one `iprewrite.reip.io/*-ip` (optional `dns`); unchanged IPs skip rewrite when `applied` matches.
+**Admin contract (one sentence):** The operator may act only where `targetNamespaceMode` / `targetNamespaces` allow; a VM is rewritten only if its pod template has `iprewrite.reip.io/enabled=true` and at least one rewrite target (`*-ip` or `*-mode=dhcp`, preferably bound by `*-mac`); unchanged config skips rewrite when `applied` matches.
 
 ### Who owns what
 
@@ -115,7 +110,7 @@ spec:
     - my-vms                    # allow-list when mode=AllowList; also used for SCC subject bindings
   virtLauncherServiceAccountNames:
     - default
-  initContainerImage: quay.io/mfagotto/ip-rewrite-operator:init-0.2.0
+  initContainerImage: quay.io/mfagotto/ip-rewrite-operator:init-0.2.1
   initContainerPullPolicy: IfNotPresent
   requestKVMDevice: true
   manageSCC: true
@@ -129,15 +124,14 @@ oc apply -f config/samples/iprewrite_v1alpha1_iprewriteconfig.yaml
 oc edit iprewriteconfig cluster
 ```
 
-Confirm the webhook serving certificate and CA bundle:
+Confirm the webhook is wired (MWC name differs by install path):
 
 ```bash
-oc -n ip-rewrite-operator get secret ip-rewrite-operator-webhook-cert
-oc get mutatingwebhookconfiguration ip-rewrite-operator \
-  -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | wc -c
+# Kustomize: usually ip-rewrite-operator. OLM: ip-rewrite.reip.io-<suffix>
+oc get mutatingwebhookconfiguration | grep ip-rewrite
 ```
 
-A non-zero CA bundle length means the Service CA injection path is populated.
+Kustomize installs use OpenShift Service CA (`secret/ip-rewrite-operator-webhook-cert`). OLM installs use OLM-injected certs mounted at `/tmp/k8s-webhook-server/serving-certs` on the operator pod.
 
 ---
 
@@ -148,15 +142,17 @@ Put labels and annotations on **`spec.template.metadata`** so KubeVirt copies th
 | Kind | Key | Example |
 |------|-----|---------|
 | **Label** (required) | `iprewrite.reip.io/enabled` | `"true"` |
-| Annotation | `iprewrite.reip.io/<iface>-ip` | `"192.168.100.60/24;192.168.100.1"` |
+| Annotation | `iprewrite.reip.io/<guest-iface>-ip` | Method 1: guest OS NIC name + static IP, e.g. `enp1s0-ip` |
+| Annotation | `iprewrite.reip.io/<id>-mac` + `<id>-ip` | Method 2: MAC + IP (same `<id>` groups the pair) |
+| Annotation | `iprewrite.reip.io/<…>-mode` | `static` \| `dhcp` (optional; default static when `-ip` set) |
 | Annotation | `iprewrite.reip.io/dns` | `"8.8.8.8,1.1.1.1"` |
-| Annotation | `iprewrite.reip.io/applied` | Fingerprint of desired IP/DNS (usually stamped automatically) |
+| Annotation | `iprewrite.reip.io/applied` | Fingerprint of desired config (usually stamped automatically) |
 
 Copy-paste fragments: [examples/vm-snippet.yaml](../examples/vm-snippet.yaml).
 
 **Two gates:** (1) namespace allowed by `targetNamespaceMode` / `targetNamespaces`, and (2) template label `enabled=true`.  
-**The label is the per-VM opt-in** — IP annotations alone do not inject.  
-**Label alone is not a rewrite** — without at least one `*-ip` annotation, the webhook admits the pod unmodified and the disk is untouched.
+**The label is the per-VM opt-in** — annotations alone do not inject.  
+**Label alone is not a rewrite** — without at least one `*-ip` **or** `*-mode=dhcp`, the webhook admits the pod unmodified and the disk is untouched.
 
 ### When rewrite does / does not run
 
@@ -164,20 +160,80 @@ Copy-paste fragments: [examples/vm-snippet.yaml](../examples/vm-snippet.yaml).
 |-----------|--------|
 | Mode **AllowList**, NS **not** in `targetNamespaces` (even if `enabled=true`) | No init inject (0.2.1+) |
 | Mode **AllowList**, empty `targetNamespaces` | No inject (deny all) |
-| Mode **All**, any NS + `enabled=true` + `*-ip` | Inject allowed (SCC auto-bind still uses listed NS only — see Limitations) |
+| Mode **All**, any NS + `enabled=true` + (`*-ip` or `*-mode=dhcp`) | Inject allowed (SCC auto-bind still uses listed NS only — see §4) |
 | Namespace allowed, **no** `enabled=true` | Webhook not invoked; no rewrite |
-| `enabled=true`, **no** `*-ip` | No inject; guest network unchanged |
-| `enabled` + IPs, `applied` matches desired fingerprint | No inject (noop restart) |
-| `enabled` + IPs, `applied` missing or mismatch | Init inject → offline rewrite → `applied` stamped after guest agent confirms |
+| `enabled=true`, no `*-ip` and no `*-mode=dhcp` | No inject; guest network unchanged |
+| `enabled` + desired config, `applied` matches fingerprint | No inject (noop restart) |
+| `enabled` + desired config, `applied` missing or mismatch | Init inject → offline rewrite → `applied` stamped after guest agent confirms |
 
-### Choosing `<iface>` (important in 0.2.0)
+### Choosing how to bind IP to a NIC (pick **one** method per VM)
 
-The annotation key is `iprewrite.reip.io/<iface>-ip`. Meaning of `<iface>`:
+The administrator chooses **exactly one** binding style for a given VM (and, later, for a given IPRewriteClaim). **Do not mix** guest-interface-name keys and `*-mac` mappings on the same VM YAML.
 
-| Guest | What to put in `<iface>` |
-|-------|---------------------------|
-| **RHEL / Linux** | The **real** guest device name (NetworkManager `interface-name` or ifcfg `DEVICE`). RHEL 8/9 often use `eth0`. **RHEL 10** commonly uses `enp1s0`. A wrong name means the init finds no config and fails. Confirm with `ip -br link` on the guest (or on your golden image) before annotating. |
-| **Windows** (typical single NIC) | A **logical** name in the key only. The handler selects the real Tcpip adapter; it does not require the Windows connection to be named `eth0`. Using `eth0` in the key is the supported convention for 0.2.0. |
+| Method | When to use | What you declare |
+|--------|-------------|------------------|
+| **1 — Guest interface name + IP** | First boot / greenfield when you know the OS NIC name | `iprewrite.reip.io/<guest-iface>-ip` (e.g. `enp1s0-ip`, `eth0-ip`) or `…-mode=dhcp` |
+| **2 — MAC + IP** | **DR / black-site / brownfield** where the MAC is the stable NIC identity | `iprewrite.reip.io/<id>-mac` **and** matching `<id>-ip` (or `<id>-mode=dhcp`) |
+
+The operator does **not** invent the binding — **you** annotate. GitOps/automation that acts as admin is fine; the operator never auto-picks a MAC for an IP.
+
+#### Method 1 — Guest interface name (first boot friendly)
+
+If you know how the guest names the NIC (you did your homework for that OS image), bind IP to that name. This works on the **first** virt-launcher start: init looks up NM/ifcfg by device name (and can create a profile for that name on blank goldens).
+
+```yaml
+metadata:
+  labels:
+    iprewrite.reip.io/enabled: "true"
+  annotations:
+    iprewrite.reip.io/enp1s0-ip: "192.168.100.64/24;192.168.100.1"
+    iprewrite.reip.io/dns: "8.8.8.8,1.1.1.1"
+# Do NOT also set *-mac on this VM.
+```
+
+Caveat: guest names differ by OS/version (`eth0` vs `enp1s0`). Fine when the image is known; brittle across heterogeneous fleets or after NIC renames.
+
+#### Method 2 — MAC + IP (recommended for DR / black site)
+
+For disaster recovery and cold-site restore, the **MAC does not change** when you only change IP annotations or claims. Pin the MAC and bind L3 to it so you are independent of what RHEL 8/9/10 (or Windows) calls the device.
+
+**Advice:** For DR-ready VMs, **pin `macAddress` on the KubeVirt interface** in the VirtualMachine spec and use that same value in `*-mac`. Do not rely on “first boot rewrote the VM YAML with a MAC” — KubeVirt assigns the live MAC on the **VMI**; the VirtualMachine object is not always updated.
+
+```yaml
+spec:
+  template:
+    metadata:
+      labels:
+        iprewrite.reip.io/enabled: "true"
+      annotations:
+        # <id> only groups -mac with -ip; it is not an OS device name
+        iprewrite.reip.io/nic0-mac: "02:00:00:aa:bb:64"
+        iprewrite.reip.io/nic0-ip: "192.168.100.64/24;192.168.100.1"
+    spec:
+      domain:
+        devices:
+          interfaces:
+            - name: secondary
+              bridge: {}
+              macAddress: "02:00:00:aa:bb:64"   # pin for DR — same as *-mac
+```
+
+If the MAC was not pinned at create time: start once, read it from the **VMI**, then switch this VM to Method 2 annotations (and remove Method 1 guest-name keys):
+
+```bash
+oc get vmi <vm-name> -n <namespace> \
+  -o jsonpath='{range .status.interfaces[*]}{.name}{" "}{.mac}{"\n"}{end}'
+```
+
+#### Mutual exclusion
+
+| On one VM (or future Claim) | Allowed? |
+|-----------------------------|----------|
+| Only guest-iface `-ip` / `-mode` (Method 1) | Yes |
+| Only `*-mac` + `*-ip` / `*-mode` (Method 2) | Yes |
+| Both Method 1 guest-name keys **and** `*-mac` on the same VM | **No** — choose one method |
+
+Webhook enforcement of that exclusivity may land with the Claim/API hardening; until then, treat it as a **hard admin/GitOps rule**.
 
 Do **not** also set the same static address in CloudInit `networkData` — that races with offline rewrite. CloudInit `userData` (hostname, scripts) is fine.
 
@@ -203,7 +259,7 @@ oc -n ip-rewrite-operator logs deploy/ip-rewrite-operator --tail=100 \
   | grep -E 'Injected IP rewrite|skipping'
 ```
 
-Look for `Injected IP rewrite init container` and image tag `init-0.2.0`.
+Look for `Injected IP rewrite init container` and image tag `init-0.2.1`.
 
 **Init container:**
 
@@ -221,7 +277,7 @@ Expect successful OS detection and `IP rewrite entrypoint completed successfully
 
 ## 8. Unchanged IP (no-op restart)
 
-When the guest agent reports the desired IPv4 on a non-loopback NIC, the operator writes `iprewrite.reip.io/applied` on the VM template (a fingerprint of the desired `*-ip` / `dns` annotations). The next stop/start with the **same** IP and DNS **skips** init injection.
+When the guest agent confirms the desired config (static: expected IPv4; DHCP: a non-link-local IPv4 on the targeted NIC), the operator writes `iprewrite.reip.io/applied` on the VM template (fingerprint of desired `*-ip` / `*-mode` / `*-mac` / `*-interface` / `dns`). The next stop/start with the **same** desired config **skips** init injection.
 
 Expect operator logs mentioning an applied fingerprint match, and **no** `ip-rewrite` init on the virt-launcher pod.
 
@@ -235,12 +291,10 @@ Edit `iprewrite.reip.io/<iface>-ip` and/or `dns` on the template. The fingerprin
 
 ## 10. Limitations
 
-- IPv4 only; no hostname rewrite; no BitLocker
-- PVC-backed disks only; live migration pods are skipped
-- Webhook failure policy is `Ignore` (fail-open if the webhook is unavailable)
-- Guests: RHEL and Windows only (not CentOS Stream)
-- **Namespace scope:** `spec.targetNamespaceMode` is **AllowList** (default) or **All**. AllowList uses `targetNamespaces` for inject + `applied` stamping (empty list = deny all). **All** allows any namespace when the VM opts in; the operator does **not** auto-grant SCC use in every namespace — list NS under `targetNamespaces` for SCC subjects, or manage SCC out of band. If the config cannot be read, the webhook fail-opens (no inject).
-- **NIC identity:** selection uses the guest-oriented `<iface>` in the annotation key (exact match on Linux; logical name on single-NIC Windows). Prefer confirming the Linux device name on each image.
+- IPv4 only (no IPv6); no hostname rewrite; no BitLocker
+- PVC-backed root disks only; live-migration virt-launcher pods are not rewritten
+- Admission webhook is installed with `failurePolicy: Ignore` (fail-open). `IPRewriteConfig.spec.webhookFailurePolicy` does not change the live MWC
+- Supported guests: RHEL 7–10 and Windows Server 2016–2025 / Windows 11 only (CentOS Stream and other clones are not supported)
 
 ---
 
@@ -248,10 +302,12 @@ Edit `iprewrite.reip.io/<iface>-ip` and/or `dns` on the template. The fingerprin
 
 | Symptom | What to check |
 |---------|----------------|
-| No init injected | Label `iprewrite.reip.io/enabled=true` on **template** labels; NS allowed (`AllowList` membership or mode `All`); webhook CA bundle present; `applied` does not already match the current IP/DNS |
+| No init injected | Label `iprewrite.reip.io/enabled=true` on **template** labels; NS allowed (`AllowList` membership or mode `All`); at least one `*-ip` or `*-mode=dhcp`; webhook CA bundle present; `applied` does not already match desired fingerprint |
 | Init runs in an unexpected namespace | Confirm `targetNamespaceMode` / `targetNamespaces`; under AllowList only listed NS receive inject |
-| Linux rewrite fails / interface not found | `<iface>` must match the guest NIC (`enp1s0` vs `eth0` on RHEL 10 is a common mistake) |
-| Init fails OS detection | Supported guest OS; root PVC mounted into the init; image tag `init-0.2.0` |
+| Linux rewrite fails / interface not found | Method 1: `<guest-iface>` must match NM/ifcfg (`enp1s0` vs `eth0`). Method 2: ensure `*-mac` matches the NIC and you did not also leave Method 1 guest-name keys on the same VM |
+| Init fails OS detection | Supported guest OS; root PVC mounted into the init; image tag `init-0.2.1` |
+| Preparing a VM for DR / black site | Use Method 2: pin `macAddress` on the KubeVirt interface and bind rewrite with `*-mac` + `*-ip` |
+| Do not know which MAC to annotate | Pin `macAddress` up front, or `oc get vmi …` after first start (VM YAML may still omit MAC), then use Method 2 only |
 | `applied` never stamped | Guest agent connected; expected IPv4 visible to the agent; NS allowed by mode/list; label still `enabled=true` |
 | IP does not stick after boot | CloudInit `networkData` (or similar) overriding the offline config — remove conflicting guest network cloud-init |
 | Windows shows Install Windows / “unexpected restart” | Disk left mid-Setup from a short verify boot. Re-clone from a finished golden image or snapshot |
@@ -265,7 +321,7 @@ Edit `iprewrite.reip.io/<iface>-ip` and/or `dns` on the template. The fingerprin
 | Document | Audience |
 |----------|----------|
 | [architecture.md](architecture.md) | How webhook, init, and applied-stamping fit together |
-| [olm.md](olm.md) | OLM packaging and catalog details (maintainers / advanced install) |
-| [hand-install-0.2.0.md](hand-install-0.2.0.md) | Step-by-step OLM lab hand-install notes |
-| [test-records/](test-records/README.md) | Scrubbed beta validation matrix and gate |
-| [ROADMAP.md](ROADMAP.md) | Planned follow-ups after 0.2.0 |
+| [olm.md](olm.md) | OLM packaging and catalog (maintainers / advanced install) |
+| [CHANGELOG.md](../CHANGELOG.md) | 0.2.1 release notes |
+| [test-records/](test-records/README.md) | Scrubbed beta validation matrix and gates |
+| [ROADMAP.md](ROADMAP.md) | Closed 0.2.1; planned 0.2.2 |

@@ -32,7 +32,7 @@ const (
 )
 
 // VMAppliedReconciler stamps iprewrite.reip.io/applied on the VM template after
-// the guest agent reports the desired IPv4 on a non-loopback interface.
+// the guest agent reports the desired config on a non-loopback interface.
 type VMAppliedReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -62,7 +62,11 @@ func (r *VMAppliedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if labels[ipwebhook.EnabledLabel] != "true" {
 		return ctrl.Result{}, nil
 	}
-	if !hasDesiredIPAnnotations(anns) {
+	if !ipwebhook.HasRewriteRequest(anns) {
+		return ctrl.Result{}, nil
+	}
+	if err := ipwebhook.ValidateBindingMethod(anns); err != nil {
+		logger.Info("skipping applied stamp: invalid binding method", "reason", err.Error())
 		return ctrl.Result{}, nil
 	}
 
@@ -79,11 +83,22 @@ func (r *VMAppliedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{RequeueAfter: appliedRequeue}, nil
 	}
 
-	expectedIPs := desiredIPv4s(anns)
-	preferMAC := preferredMAC(vmi)
-	if !GuestReportsExpectedIPv4(vmi.Status.Interfaces, expectedIPs, preferMAC) {
-		logger.V(1).Info("guest IPs do not yet match desired",
-			"expected", expectedIPs, "preferMAC", preferMAC)
+	preferMAC := preferredMAC(vmi, anns)
+	ready := false
+	if ipwebhook.IsDHCPOnly(anns) {
+		ready = GuestHasUsableIPv4(vmi.Status.Interfaces, preferMAC)
+		if !ready {
+			logger.V(1).Info("waiting for DHCP lease on guest", "preferMAC", preferMAC)
+		}
+	} else {
+		expectedIPs := desiredIPv4s(anns)
+		ready = GuestReportsExpectedIPv4(vmi.Status.Interfaces, expectedIPs, preferMAC)
+		if !ready {
+			logger.V(1).Info("guest IPs do not yet match desired",
+				"expected", expectedIPs, "preferMAC", preferMAC)
+		}
+	}
+	if !ready {
 		return ctrl.Result{RequeueAfter: appliedRequeue}, nil
 	}
 
@@ -144,17 +159,6 @@ func (r *VMAppliedReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-func hasDesiredIPAnnotations(anns map[string]string) bool {
-	for k := range anns {
-		if strings.HasPrefix(k, ipwebhook.AnnotationPrefix) &&
-			strings.HasSuffix(k, "-ip") &&
-			k != ipwebhook.AppliedAnnotation {
-			return true
-		}
-	}
-	return false
-}
-
 func desiredIPv4s(anns map[string]string) []string {
 	var out []string
 	for k, v := range anns {
@@ -189,10 +193,52 @@ func parseAnnotationIPv4(value string) string {
 	return ip.To4().String()
 }
 
-func preferredMAC(vmi *virtv1.VirtualMachineInstance) string {
+// preferredMAC resolves targeting: annotation *-mac → *-interface (KV name →
+// MacAddress on the VMI) → first VMI device MacAddress.
+func preferredMAC(vmi *virtv1.VirtualMachineInstance, anns map[string]string) string {
+	if mac := annotationMAC(anns); mac != "" {
+		return mac
+	}
+	if name := annotationKVInterface(anns); name != "" {
+		for _, iface := range vmi.Spec.Domain.Devices.Interfaces {
+			if iface.Name == name && iface.MacAddress != "" {
+				return strings.ToLower(iface.MacAddress)
+			}
+		}
+	}
 	for _, iface := range vmi.Spec.Domain.Devices.Interfaces {
 		if iface.MacAddress != "" {
 			return strings.ToLower(iface.MacAddress)
+		}
+	}
+	return ""
+}
+
+func annotationMAC(anns map[string]string) string {
+	for k, v := range anns {
+		if !strings.HasPrefix(k, ipwebhook.AnnotationPrefix) {
+			continue
+		}
+		suf := strings.TrimPrefix(k, ipwebhook.AnnotationPrefix)
+		if strings.HasSuffix(suf, "-mac") {
+			if mac := strings.ToLower(strings.TrimSpace(v)); mac != "" {
+				return mac
+			}
+		}
+	}
+	return ""
+}
+
+func annotationKVInterface(anns map[string]string) string {
+	for k, v := range anns {
+		if !strings.HasPrefix(k, ipwebhook.AnnotationPrefix) {
+			continue
+		}
+		suf := strings.TrimPrefix(k, ipwebhook.AnnotationPrefix)
+		if strings.HasSuffix(suf, "-interface") {
+			if name := strings.TrimSpace(v); name != "" {
+				return name
+			}
 		}
 	}
 	return ""
@@ -214,12 +260,12 @@ func guestAgentConnected(vmi *virtv1.VirtualMachineInstance) bool {
 }
 
 // GuestReportsExpectedIPv4 returns true when every expected IPv4 appears on a
-// non-loopback guest interface. Prefers the Multus NIC MAC when provided.
+// non-loopback guest interface. Prefers preferMAC when provided.
 func GuestReportsExpectedIPv4(ifaces []virtv1.VirtualMachineInstanceNetworkInterface, expected []string, preferMAC string) bool {
 	if len(expected) == 0 {
 		return false
 	}
-	reported := collectGuestIPv4s(ifaces, preferMAC)
+	reported := collectGuestIPv4s(ifaces, preferMAC, false)
 	if len(reported) == 0 {
 		return false
 	}
@@ -238,7 +284,13 @@ func GuestReportsExpectedIPv4(ifaces []virtv1.VirtualMachineInstanceNetworkInter
 	return true
 }
 
-func collectGuestIPv4s(ifaces []virtv1.VirtualMachineInstanceNetworkInterface, preferMAC string) []string {
+// GuestHasUsableIPv4 reports a non-loopback, non-link-local IPv4 (DHCP lease
+// confirmation). Prefers preferMAC when provided.
+func GuestHasUsableIPv4(ifaces []virtv1.VirtualMachineInstanceNetworkInterface, preferMAC string) bool {
+	return len(collectGuestIPv4s(ifaces, preferMAC, true)) > 0
+}
+
+func collectGuestIPv4s(ifaces []virtv1.VirtualMachineInstanceNetworkInterface, preferMAC string, usableOnly bool) []string {
 	preferMAC = strings.ToLower(preferMAC)
 	var preferred, primary, anyNonLo []string
 
@@ -246,7 +298,7 @@ func collectGuestIPv4s(ifaces []virtv1.VirtualMachineInstanceNetworkInterface, p
 		if isLoopbackIface(iface) {
 			continue
 		}
-		ips := ipv4sFromIface(iface)
+		ips := ipv4sFromIface(iface, usableOnly)
 		if len(ips) == 0 {
 			continue
 		}
@@ -285,11 +337,14 @@ func isLoopbackIface(iface virtv1.VirtualMachineInstanceNetworkInterface) bool {
 	return false
 }
 
-func ipv4sFromIface(iface virtv1.VirtualMachineInstanceNetworkInterface) []string {
+func ipv4sFromIface(iface virtv1.VirtualMachineInstanceNetworkInterface, usableOnly bool) []string {
 	var out []string
 	for _, raw := range append([]string{iface.IP}, iface.IPs...) {
 		ip := net.ParseIP(stripCIDR(raw))
 		if ip == nil || ip.To4() == nil || ip.IsLoopback() {
+			continue
+		}
+		if usableOnly && ip.IsLinkLocalUnicast() {
 			continue
 		}
 		out = append(out, ip.To4().String())

@@ -1,0 +1,82 @@
+# Catalog serving image: rebuild opm + grpc_health_probe with current Go so
+# Quay Clair Go-module analysis stays at 0 fixable (upstream release binaries
+# embed older stdlib/x/crypto/grpc and fail the gate).
+#
+# Build context: repo root (needs catalog FBC under /configs supplied by
+# hack/catalog-build.sh via a staging dir, OR pass --build-arg).
+#
+# Builder/runtime digests match the manager Dockerfile.
+
+ARG GO_TOOLSET_DIGEST=sha256:b9f867772f02ef0c8167b1ac327b615c9c6b06be16f5a42ea322597633d1d25e
+ARG UBI_MICRO_DIGEST=sha256:2ad0f98cb13160c4773c945ef93f88b25831c7f27cd3780d72a7e78b210ea72b
+ARG OPM_REF=v1.74.0
+ARG GRPC_HEALTH_PROBE_REF=v0.4.63
+
+FROM registry.access.redhat.com/ubi10/go-toolset@${GO_TOOLSET_DIGEST} AS builder
+ARG OPM_REF
+ARG GRPC_HEALTH_PROBE_REF
+USER 0
+WORKDIR /build
+
+RUN dnf -y install --nodocs git \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# --- opm from operator-registry, deps bumped for Clair ---
+RUN git clone --depth 1 --branch "${OPM_REF}" \
+      https://github.com/operator-framework/operator-registry.git opm-src
+WORKDIR /build/opm-src
+# Rebuild with current go-toolset (fixes stdlib) and force Clair-fixable
+# modules past FixedBy versions. tidy then re-get so deps are not downgraded.
+# containers_image_openpgp avoids CGO gpgme.
+RUN go get \
+      golang.org/x/crypto@v0.59.0 \
+      golang.org/x/net@v0.63.0 \
+      golang.org/x/text@v0.44.0 \
+      golang.org/x/sys@v0.50.0 \
+      google.golang.org/grpc@v1.85.0 \
+      github.com/go-jose/go-jose/v4@v4.1.9 \
+      github.com/go-git/go-git/v5@v5.19.3 \
+      go.opentelemetry.io/otel/sdk@v1.47.0 \
+      go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0 \
+      go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.47.0 \
+      github.com/containerd/containerd@v1.7.36 \
+      github.com/klauspost/compress@v1.20.5 \
+      github.com/google/cel-go@v0.30.0 \
+      github.com/docker/distribution@v2.8.4-0.20260923142519-db037680f2ac+incompatible \
+    && go mod tidy \
+    && go get \
+      golang.org/x/crypto@v0.59.0 \
+      golang.org/x/net@v0.63.0 \
+      google.golang.org/grpc@v1.85.0 \
+      github.com/go-jose/go-jose/v4@v4.1.9 \
+      github.com/go-git/go-git/v5@v5.19.3 \
+      go.opentelemetry.io/otel/sdk@v1.47.0 \
+      go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0 \
+      go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.47.0 \
+      github.com/klauspost/compress@v1.20.5 \
+      github.com/google/cel-go@v0.30.0 \
+      github.com/docker/distribution@v2.8.4-0.20260923142519-db037680f2ac+incompatible \
+    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+         go build -trimpath -tags containers_image_openpgp \
+         -ldflags="-s -w" -o /build/opm ./cmd/opm
+
+# --- grpc_health_probe (CatalogSource probe) ---
+WORKDIR /build
+RUN git clone --depth 1 --branch "${GRPC_HEALTH_PROBE_REF}" \
+      https://github.com/grpc-ecosystem/grpc-health-probe.git probe-src
+WORKDIR /build/probe-src
+RUN go get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.63.0 google.golang.org/grpc@v1.85.0 \
+    && go mod tidy \
+    && go get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.63.0 google.golang.org/grpc@v1.85.0 \
+    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+         go build -trimpath -ldflags="-s -w" -o /build/grpc_health_probe .
+
+FROM registry.access.redhat.com/ubi10/ubi-micro@${UBI_MICRO_DIGEST}
+COPY --from=builder /build/opm /bin/opm
+COPY --from=builder /build/grpc_health_probe /bin/grpc_health_probe
+# FBC configs are injected by hack/catalog-build.sh (COPY catalog /configs)
+COPY catalog /configs
+USER 1001
+ENTRYPOINT ["/bin/opm"]
+CMD ["serve", "/configs"]

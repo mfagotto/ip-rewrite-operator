@@ -1,22 +1,17 @@
-# Lean fragments for VirtualMachine opt-in (0.2.0).
-# Copy the template.metadata labels/annotations onto your VM.
-# Put them on spec.template.metadata so KubeVirt copies them to the virt-launcher pod.
+# Lean fragments for VirtualMachine opt-in (0.2.1).
+# Copy labels/annotations onto spec.template.metadata (KubeVirt copies them to virt-launcher).
 #
-# Annotation shape is the same for Linux and Windows:
-#   iprewrite.reip.io/<iface>-ip: "<ipv4>/<prefix>;<gateway>"
-#   iprewrite.reip.io/dns: "<dns1>,<dns2>"   # optional
+# Pick ONE binding method per VM (do not mix on the same YAML / future Claim):
+#   Method 1 — guest OS interface name + IP  (first boot / known image)
+#   Method 2 — MAC + IP                       (DR / black site; pin macAddress)
 #
-# <iface> meaning differs by guest OS in 0.2.0 — see comments on each example.
-# (0.2.1 plans MAC / KubeVirt interface-name targeting instead.)
+# See docs/user-guide.md § “Choosing how to bind IP to a NIC”.
 ---
-# Example A — RHEL / Linux
-# <iface> MUST be the real guest device name (NM interface-name / ifcfg DEVICE).
-# Wrong name → init finds no config and fails.
-# Typical: RHEL 8/9 often eth0; RHEL 10 often enp1s0 (confirm in guest or golden).
+# Method 1 — guest interface name + static IP (works on first boot)
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
 metadata:
-  name: example-rhel
+  name: example-by-guest-iface
   namespace: my-vms
 spec:
   template:
@@ -24,19 +19,17 @@ spec:
       labels:
         iprewrite.reip.io/enabled: "true"
       annotations:
-        # Use the actual guest NIC name for this image:
+        # <guest-iface> must match the OS NIC name for this image
         iprewrite.reip.io/enp1s0-ip: "10.0.2.100/24;10.0.2.1"
         iprewrite.reip.io/dns: "10.0.2.10,10.0.2.11"
+        # Do NOT set *-mac on this VM when using Method 1.
     spec: {}
 ---
-# Example B — Windows Server (single NIC)
-# Same annotation keys. For one NIC, the Windows handler matches the real
-# Tcpip adapter and largely ignores the <iface> string — eth0 is a
-# conventional logical id, not the Connection name "Ethernet".
+# Method 1 — guest interface name + DHCP
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
 metadata:
-  name: example-windows
+  name: example-by-guest-iface-dhcp
   namespace: my-vms
 spec:
   template:
@@ -44,6 +37,56 @@ spec:
       labels:
         iprewrite.reip.io/enabled: "true"
       annotations:
-        iprewrite.reip.io/eth0-ip: "10.0.2.110/24;10.0.2.1"
-        iprewrite.reip.io/dns: "10.0.2.10,10.0.2.11"
+        iprewrite.reip.io/eth0-mode: "dhcp"
     spec: {}
+---
+# Method 2 — MAC + IP (DR / black site). Pin macAddress on the KubeVirt NIC.
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: example-by-mac
+  namespace: my-vms
+spec:
+  template:
+    metadata:
+      labels:
+        iprewrite.reip.io/enabled: "true"
+      annotations:
+        # <id> only groups -mac with -ip; not an OS device name
+        iprewrite.reip.io/nic0-mac: "02:00:00:aa:bb:cc"
+        iprewrite.reip.io/nic0-ip: "10.0.2.100/24;10.0.2.1"
+        iprewrite.reip.io/dns: "10.0.2.10,10.0.2.11"
+        # Do NOT also set enp1s0-ip / eth0-ip on this VM.
+    spec:
+      domain:
+        devices:
+          interfaces:
+            - name: secondary
+              bridge: {}
+              macAddress: "02:00:00:aa:bb:cc"   # pin for DR — same value as *-mac
+      networks:
+        - name: secondary
+          multus:
+            networkName: my-vms/my-l2
+---
+# Method 2 — MAC + DHCP
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: example-by-mac-dhcp
+  namespace: my-vms
+spec:
+  template:
+    metadata:
+      labels:
+        iprewrite.reip.io/enabled: "true"
+      annotations:
+        iprewrite.reip.io/nic0-mac: "02:00:00:aa:bb:cd"
+        iprewrite.reip.io/nic0-mode: "dhcp"
+    spec:
+      domain:
+        devices:
+          interfaces:
+            - name: secondary
+              bridge: {}
+              macAddress: "02:00:00:aa:bb:cd"

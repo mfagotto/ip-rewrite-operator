@@ -8,6 +8,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -74,18 +75,154 @@ func rewritePod(ns string) corev1.Pod {
 
 func TestAnnotationsToEnvVars(t *testing.T) {
 	env := annotationsToEnvVars(map[string]string{
-		"iprewrite.reip.io/eth0-ip": "10.0.2.100/24;10.0.2.1",
-		"iprewrite.reip.io/dns":     "10.0.2.10,10.0.2.11",
-		"other.io/foo":              "bar",
+		"iprewrite.reip.io/eth0-ip":        "10.0.2.100/24;10.0.2.1",
+		"iprewrite.reip.io/eth0-mode":      "static",
+		"iprewrite.reip.io/eth0-mac":       "02:00:00:aa:bb:cc",
+		"iprewrite.reip.io/eth0-interface": "net1",
+		"iprewrite.reip.io/dns":            "10.0.2.10,10.0.2.11",
+		"other.io/foo":                     "bar",
 	})
-	if len(env) != 2 {
-		t.Fatalf("expected 2 env vars, got %d", len(env))
+	want := map[string]string{
+		"IPREWRITE_DNS":            "10.0.2.10,10.0.2.11",
+		"IPREWRITE_ETH0_IP":        "10.0.2.100/24;10.0.2.1",
+		"IPREWRITE_ETH0_INTERFACE": "net1",
+		"IPREWRITE_ETH0_MAC":       "02:00:00:aa:bb:cc",
+		"IPREWRITE_ETH0_MODE":      "static",
 	}
-	if env[0].Name != "IPREWRITE_DNS" || env[0].Value != "10.0.2.10,10.0.2.11" {
-		t.Fatalf("unexpected DNS env: %+v", env[0])
+	if len(env) != len(want) {
+		t.Fatalf("expected %d env vars, got %d (%+v)", len(want), len(env), env)
 	}
-	if env[1].Name != "IPREWRITE_ETH0_IP" || env[1].Value != "10.0.2.100/24;10.0.2.1" {
-		t.Fatalf("unexpected eth0 env: %+v", env[1])
+	for _, e := range env {
+		if want[e.Name] != e.Value {
+			t.Fatalf("env %s=%q want %q", e.Name, e.Value, want[e.Name])
+		}
+	}
+}
+
+func TestHasRewriteRequestAndDHCPOnly(t *testing.T) {
+	if HasRewriteRequest(map[string]string{"iprewrite.reip.io/dns": "8.8.8.8"}) {
+		t.Fatal("dns-only must not request rewrite")
+	}
+	if !HasRewriteRequest(map[string]string{"iprewrite.reip.io/eth0-ip": "10.0.0.1/24;10.0.0.254"}) {
+		t.Fatal("*-ip must request rewrite")
+	}
+	dhcp := map[string]string{"iprewrite.reip.io/net1-mode": "dhcp", "iprewrite.reip.io/net1-mac": "02:00:00:11:22:33"}
+	if !HasRewriteRequest(dhcp) {
+		t.Fatal("mode=dhcp must request rewrite")
+	}
+	if !IsDHCPOnly(dhcp) {
+		t.Fatal("expected DHCP-only")
+	}
+	if IsDHCPOnly(map[string]string{
+		"iprewrite.reip.io/eth0-mode": "dhcp",
+		"iprewrite.reip.io/eth0-ip":   "10.0.0.1/24;10.0.0.254",
+	}) {
+		t.Fatal("static IP present → not DHCP-only")
+	}
+}
+
+func TestDesiredConfigFingerprintIncludesCompanions(t *testing.T) {
+	base := map[string]string{"iprewrite.reip.io/eth0-ip": "10.0.0.1/24;10.0.0.254"}
+	withMac := map[string]string{
+		"iprewrite.reip.io/eth0-ip":  "10.0.0.1/24;10.0.0.254",
+		"iprewrite.reip.io/eth0-mac": "02:00:00:aa:bb:cc",
+	}
+	if DesiredConfigFingerprint(base) == DesiredConfigFingerprint(withMac) {
+		t.Fatal("fingerprint must change when MAC targeting is added")
+	}
+}
+
+func TestValidateBindingMethod(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		anns    map[string]string
+		wantErr bool
+	}{
+		{
+			name: "method1 guest name only",
+			anns: map[string]string{
+				"iprewrite.reip.io/enp1s0-ip": "10.0.2.100/24;10.0.2.1",
+			},
+		},
+		{
+			name: "method2 mac + ip",
+			anns: map[string]string{
+				"iprewrite.reip.io/nic0-mac": "02:00:00:aa:bb:cc",
+				"iprewrite.reip.io/nic0-ip":  "10.0.2.100/24;10.0.2.1",
+			},
+		},
+		{
+			name: "method2 multi-nic all mac",
+			anns: map[string]string{
+				"iprewrite.reip.io/nic0-mac": "02:00:00:aa:bb:01",
+				"iprewrite.reip.io/nic0-ip":  "10.0.2.100/24;10.0.2.1",
+				"iprewrite.reip.io/nic1-mac": "02:00:00:aa:bb:02",
+				"iprewrite.reip.io/nic1-ip":  "10.0.3.100/24;10.0.3.1",
+			},
+		},
+		{
+			name: "method2 dhcp by mac",
+			anns: map[string]string{
+				"iprewrite.reip.io/nic0-mac":  "02:00:00:aa:bb:cc",
+				"iprewrite.reip.io/nic0-mode": "dhcp",
+			},
+		},
+		{
+			name: "reject mix guest-name and mac",
+			anns: map[string]string{
+				"iprewrite.reip.io/enp1s0-ip": "10.0.2.100/24;10.0.2.1",
+				"iprewrite.reip.io/nic0-mac":  "02:00:00:aa:bb:cc",
+				"iprewrite.reip.io/nic0-ip":   "10.0.3.100/24;10.0.3.1",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject partial mac on one of two nics",
+			anns: map[string]string{
+				"iprewrite.reip.io/nic0-mac": "02:00:00:aa:bb:01",
+				"iprewrite.reip.io/nic0-ip":  "10.0.2.100/24;10.0.2.1",
+				"iprewrite.reip.io/nic1-ip":  "10.0.3.100/24;10.0.3.1",
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateBindingMethod(tc.anns)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestHandleDeniesMixedBindingMethod(t *testing.T) {
+	pod := rewritePod("my-vms")
+	pod.Annotations = map[string]string{
+		"iprewrite.reip.io/enp1s0-ip": "10.0.2.100/24;10.0.2.1",
+		"iprewrite.reip.io/nic0-mac":  "02:00:00:aa:bb:cc",
+		"iprewrite.reip.io/nic0-ip":   "10.0.3.100/24;10.0.3.1",
+	}
+	raw, _ := json.Marshal(pod)
+	h := &Handler{
+		Client:             fakeClientWithTargetNS(t, "my-vms"),
+		InitContainerImage: "init:dev",
+	}
+	resp := h.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "my-vms",
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if resp.Allowed {
+		t.Fatal("expected Denied for mixed Method 1 + Method 2 annotations")
+	}
+	if resp.Result == nil || !strings.Contains(resp.Result.Message, "binding method") {
+		t.Fatalf("expected binding method deny message, got %#v", resp.Result)
 	}
 }
 
@@ -187,6 +324,37 @@ func TestHandleInjectsInit(t *testing.T) {
 	}
 }
 
+func TestResolveInitSettingsPrefersIPRewriteConfig(t *testing.T) {
+	cfg := &iprewritev1alpha1.IPRewriteConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+		Spec: iprewritev1alpha1.IPRewriteConfigSpec{
+			TargetNamespaces:        []string{"my-vms"},
+			InitContainerImage:      "quay.io/example/init:from-cr",
+			InitContainerPullPolicy: "Always",
+			RequestKVMDevice:        boolPtr(false),
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cfg).Build()
+	h := &Handler{
+		Client:                  cl,
+		InitContainerImage:      "init:flag-default",
+		InitContainerPullPolicy: corev1.PullIfNotPresent,
+		RequestKVMDevice:        true,
+	}
+	image, pull, kvm := h.resolveInitSettings(context.Background())
+	if image != "quay.io/example/init:from-cr" {
+		t.Fatalf("image=%q want CR override", image)
+	}
+	if pull != corev1.PullAlways {
+		t.Fatalf("pull=%q want Always", pull)
+	}
+	if kvm {
+		t.Fatal("expected RequestKVMDevice=false from CR")
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
 func TestHandleSkipsOutsideTargetNamespaces(t *testing.T) {
 	pod := rewritePod("other-ns")
 	raw, _ := json.Marshal(pod)
@@ -264,6 +432,16 @@ func TestPhase0aGAScopeMatrix(t *testing.T) {
 			podNS:      "anywhere",
 			mode:       iprewritev1alpha1.TargetNamespaceModeAll,
 			emptyList:  true,
+			wantInject: true,
+		},
+		{
+			name:     "in-scope mode=dhcp without *-ip injects",
+			podNS:    "vm-net-demo",
+			targetNS: []string{"vm-net-demo"},
+			annotations: map[string]string{
+				"iprewrite.reip.io/net1-mode": "dhcp",
+				"iprewrite.reip.io/net1-mac":  "02:00:00:11:22:33",
+			},
 			wantInject: true,
 		},
 	}

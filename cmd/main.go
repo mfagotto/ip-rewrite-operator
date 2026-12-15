@@ -52,7 +52,7 @@ func main() {
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Health probe bind address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "Enable leader election for controller")
 	flag.StringVar(&certDir, "cert-dir", "/tmp/k8s-webhook-server/serving-certs",
-		"Directory with tls.crt/tls.key (OpenShift Service CA mounts here)")
+		"Directory with tls.crt/tls.key (kustomize: Service CA at /var/run/secrets/serving-cert; OLM: serving certs here)")
 	flag.IntVar(&webhookPort, "webhook-port", 9443, "Webhook listen port")
 	flag.StringVar(&initContainerImage, "init-container-image", ipwebhook.DefaultInitContainerImage,
 		"Image for the IP rewrite init container")

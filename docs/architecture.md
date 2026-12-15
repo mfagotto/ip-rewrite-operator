@@ -75,10 +75,10 @@ flowchart LR
 
 | Piece | Role |
 |-------|------|
-| Mutating webhook (`internal/webhook`) | On Pod CREATE with `enabled=true`: skip if NS not allowed (`AllowList`/`All`), migration, or matching `applied`; otherwise inject `ip-rewrite` init with disk mounts and env |
-| Init image (`images/init`) | libguestfs direct backend: OS detect → RHEL (Augeas) or Windows (`virt-windows-ip-rewrite` / hivex) |
-| VMApplied controller (`internal/controller`) | When guest agent shows expected IPv4, patch template `applied` fingerprint |
-| `IPRewriteConfig` | Cluster config: init image, SCC, `targetNamespaceMode` + `targetNamespaces` (gates **init inject** and **applied** stamping; see user guide) |
+| Mutating webhook (`internal/webhook`) | On Pod CREATE with `enabled=true`: skip if NS not allowed (`AllowList`/`All`), migration, or matching `applied`; inject when `*-ip` or `*-mode=dhcp`; map IP/DNS/mode/mac/interface → `IPREWRITE_*` |
+| Init image (`images/init`) | libguestfs direct backend: OS detect → RHEL (Augeas) or Windows (`virt-windows-ip-rewrite` / hivex); static or DHCP; MAC-preferred NIC match |
+| VMApplied controller (`internal/controller`) | Stamp `applied` after guest agent confirms static IPv4 or DHCP lease; resolve `-mac` / `-interface` |
+| `IPRewriteConfig` | Cluster config: init image, SCC object+bindings, `targetNamespaceMode` + `targetNamespaces` (gates **init inject** and **applied** stamping; see user guide) |
 
 ---
 
@@ -87,4 +87,4 @@ flowchart LR
 1. Labels/annotations must sit on **`spec.template.metadata`** so KubeVirt copies them onto the virt-launcher pod.
 2. Webhook failure policy is **`Ignore`** (fail-open): if the webhook is down, pods admit without rewrite.
 3. Webhook TLS: OLM-injected cert at `/tmp/k8s-webhook-server/serving-certs`, or OpenShift Service CA on kustomize installs.
-4. OLM packaging uses CSV `webhookdefinitions` + webhook Service; SCC and sample config are applied outside the registry+v1 bundle — see [olm.md](olm.md).
+4. OLM packaging uses CSV `webhookdefinitions` + webhook Service. SCC is not in the registry+v1 bundle; with `manageSCC: true` the operator CreateOrUpdates it from `IPRewriteConfig` — see [olm.md](olm.md).

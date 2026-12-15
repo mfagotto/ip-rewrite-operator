@@ -91,3 +91,40 @@ func TestDesiredIPv4s(t *testing.T) {
 		t.Fatalf("desiredIPv4s=%v", got)
 	}
 }
+
+func TestGuestHasUsableIPv4(t *testing.T) {
+	prefer := "02:00:00:aa:bb:60"
+	ifaces := []virtv1.VirtualMachineInstanceNetworkInterface{
+		{InterfaceName: "lo", IP: "127.0.0.1", IPs: []string{"127.0.0.1"}},
+		{InterfaceName: "eth0", MAC: prefer, IP: "169.254.1.1", IPs: []string{"169.254.1.1"}},
+	}
+	if GuestHasUsableIPv4(ifaces, prefer) {
+		t.Fatal("link-local must not count as DHCP lease")
+	}
+	ifaces[1].IP = "192.168.100.60"
+	ifaces[1].IPs = []string{"192.168.100.60"}
+	if !GuestHasUsableIPv4(ifaces, prefer) {
+		t.Fatal("expected usable IPv4 on preferred MAC")
+	}
+}
+
+func TestPreferredMACFromAnnotations(t *testing.T) {
+	vmi := &virtv1.VirtualMachineInstance{}
+	vmi.Spec.Domain.Devices.Interfaces = []virtv1.Interface{
+		{Name: "net1", MacAddress: "02:00:00:11:22:33"},
+		{Name: "default", MacAddress: "02:00:00:aa:bb:cc"},
+	}
+	if got := preferredMAC(vmi, map[string]string{
+		"iprewrite.reip.io/nic-mac": "02:00:00:DE:AD:01",
+	}); got != "02:00:00:de:ad:01" {
+		t.Fatalf("annotation mac=%q", got)
+	}
+	if got := preferredMAC(vmi, map[string]string{
+		"iprewrite.reip.io/nic-interface": "net1",
+	}); got != "02:00:00:11:22:33" {
+		t.Fatalf("kv interface mac=%q", got)
+	}
+	if got := preferredMAC(vmi, nil); got != "02:00:00:11:22:33" {
+		t.Fatalf("fallback first device mac=%q", got)
+	}
+}

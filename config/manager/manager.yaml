@@ -33,15 +33,19 @@ spec:
         control-plane: controller-manager
     spec:
       serviceAccountName: ip-rewrite-operator
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: manager
-          image: quay.io/mfagotto/ip-rewrite-operator:0.2.0
+          image: quay.io/mfagotto/ip-rewrite-operator:0.2.1
           imagePullPolicy: Always
           args:
             - --leader-elect
             - --cert-dir=/var/run/secrets/serving-cert
             - --webhook-port=9443
-            - --init-container-image=quay.io/mfagotto/ip-rewrite-operator:init-0.2.0
+            - --init-container-image=quay.io/mfagotto/ip-rewrite-operator:init-0.2.1
             - --init-container-pull-policy=IfNotPresent
             - --request-kvm-device=true
           ports:
@@ -58,6 +62,8 @@ spec:
             - name: serving-cert
               mountPath: /var/run/secrets/serving-cert
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
           livenessProbe:
             httpGet:
               path: /healthz
@@ -81,9 +87,14 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
       volumes:
         - name: serving-cert
           secret:
             secretName: ip-rewrite-operator-webhook-cert
+        - name: tmp
+          emptyDir: {}
       terminationGracePeriodSeconds: 10

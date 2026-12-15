@@ -33,14 +33,21 @@ const (
 	EnabledLabel = "iprewrite.reip.io/enabled"
 
 	// AppliedAnnotation stores DesiredConfigFingerprint of the last successfully
-	// applied IP/DNS annotations. When it matches the current desired fingerprint,
-	// the webhook skips init injection (stop/start with unchanged IP → no re-IP).
+	// applied rewrite annotations. When it matches the current desired fingerprint,
+	// the webhook skips init injection (stop/start with unchanged config → no re-IP).
 	AppliedAnnotation = "iprewrite.reip.io/applied"
 
-	// AnnotationPrefix is the shared prefix for IP/DNS/applied annotations.
+	// AnnotationPrefix is the shared prefix for rewrite annotations.
 	AnnotationPrefix = "iprewrite.reip.io/"
 	dnsSuffix        = "dns"
 	ipSuffix         = "-ip"
+	modeSuffix       = "-mode"
+	macSuffix        = "-mac"
+	interfaceSuffix  = "-interface"
+
+	// ModeDHCP / ModeStatic are values for iprewrite.reip.io/<id>-mode.
+	ModeDHCP   = "dhcp"
+	ModeStatic = "static"
 
 	initContainerName = "ip-rewrite"
 	diskMountPrefix   = "/disks/"
@@ -48,7 +55,7 @@ const (
 	kvmDeviceResource = "devices.kubevirt.io/kvm"
 
 	// DefaultInitContainerImage used when not configured.
-	DefaultInitContainerImage = "quay.io/mfagotto/ip-rewrite-operator:init-0.2.0"
+	DefaultInitContainerImage = "quay.io/mfagotto/ip-rewrite-operator:init-0.2.1"
 
 	// MutatePodPath is the admission webhook HTTP path.
 	MutatePodPath = "/mutate-v1-pod"
@@ -99,9 +106,19 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 		return admission.Allowed("")
 	}
 
+	if !HasRewriteRequest(pod.Annotations) {
+		logger.Info("No IP rewrite annotations found, skipping injection")
+		return admission.Allowed("")
+	}
+
+	if err := ValidateBindingMethod(pod.Annotations); err != nil {
+		logger.Info("Rejecting pod: invalid IP rewrite binding method", "reason", err.Error())
+		return admission.Denied(err.Error())
+	}
+
 	envVars := annotationsToEnvVars(pod.Annotations)
 	if len(envVars) == 0 {
-		logger.Info("No IP rewrite annotations found, skipping injection")
+		logger.Info("No IP rewrite env mapping produced, skipping injection")
 		return admission.Allowed("")
 	}
 
@@ -112,14 +129,7 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 		return admission.Allowed("")
 	}
 
-	image := h.InitContainerImage
-	if image == "" {
-		image = DefaultInitContainerImage
-	}
-	pullPolicy := h.InitContainerPullPolicy
-	if pullPolicy == "" {
-		pullPolicy = corev1.PullIfNotPresent
-	}
+	image, pullPolicy, requestKVM := h.resolveInitSettings(ctx)
 
 	blockVolumes := blockModeVolumes(pod)
 	volumeMounts, volumeDevices := pvcVolumeAccess(pod.Spec.Volumes, blockVolumes)
@@ -150,7 +160,7 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 		},
 	}
 
-	if h.RequestKVMDevice {
+	if requestKVM {
 		initContainer.Resources = corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{
 				corev1.ResourceName(kvmDeviceResource): resource.MustParse("1"),
@@ -200,6 +210,152 @@ func (h *Handler) namespaceTargeted(ctx context.Context, ns string) bool {
 	return cfg.Spec.NamespaceAllowed(ns)
 }
 
+// ipRewriteConfig returns the cluster singleton IPRewriteConfig when readable.
+func (h *Handler) ipRewriteConfig(ctx context.Context) (*iprewritev1alpha1.IPRewriteConfig, bool) {
+	if h.Client == nil {
+		return nil, false
+	}
+	cfg := &iprewritev1alpha1.IPRewriteConfig{}
+	if err := h.Client.Get(ctx, types.NamespacedName{Name: ipConfigName}, cfg); err != nil {
+		list := &iprewritev1alpha1.IPRewriteConfigList{}
+		if err := h.Client.List(ctx, list); err != nil || len(list.Items) == 0 {
+			return nil, false
+		}
+		return &list.Items[0], true
+	}
+	return cfg, true
+}
+
+// resolveInitSettings prefers IPRewriteConfig.spec over Deployment flag defaults.
+func (h *Handler) resolveInitSettings(ctx context.Context) (string, corev1.PullPolicy, bool) {
+	image := h.InitContainerImage
+	if image == "" {
+		image = DefaultInitContainerImage
+	}
+	pullPolicy := h.InitContainerPullPolicy
+	if pullPolicy == "" {
+		pullPolicy = corev1.PullIfNotPresent
+	}
+	requestKVM := h.RequestKVMDevice
+
+	cfg, ok := h.ipRewriteConfig(ctx)
+	if !ok {
+		return image, pullPolicy, requestKVM
+	}
+	if v := strings.TrimSpace(cfg.Spec.InitContainerImage); v != "" {
+		image = v
+	}
+	if v := strings.TrimSpace(cfg.Spec.InitContainerPullPolicy); v != "" {
+		pullPolicy = corev1.PullPolicy(v)
+	}
+	if cfg.Spec.RequestKVMDevice != nil {
+		requestKVM = *cfg.Spec.RequestKVMDevice
+	}
+	return image, pullPolicy, requestKVM
+}
+
+// ValidateBindingMethod enforces mutual exclusion of the two admin binding styles:
+//
+//	Method 1 — guest OS interface name + IP/mode (no *-mac on the VM)
+//	Method 2 — MAC + IP/mode (*-mac present; every rewrite id must have *-mac)
+//
+// Mixing guest-name-only targets with *-mac targets on the same VM is rejected.
+func ValidateBindingMethod(annotations map[string]string) error {
+	macIDs := map[string]struct{}{}
+	guestOnlyIDs := map[string]struct{}{}
+
+	for key, value := range annotations {
+		if !strings.HasPrefix(key, AnnotationPrefix) || key == AppliedAnnotation {
+			continue
+		}
+		if strings.TrimSpace(value) == "" {
+			continue
+		}
+		suffix := key[len(AnnotationPrefix):]
+		switch {
+		case strings.HasSuffix(suffix, macSuffix):
+			id := suffix[:len(suffix)-len(macSuffix)]
+			if id != "" {
+				macIDs[id] = struct{}{}
+			}
+		}
+	}
+
+	for key, value := range annotations {
+		if !strings.HasPrefix(key, AnnotationPrefix) || key == AppliedAnnotation {
+			continue
+		}
+		suffix := key[len(AnnotationPrefix):]
+		var id string
+		switch {
+		case strings.HasSuffix(suffix, ipSuffix) && strings.TrimSpace(value) != "":
+			id = suffix[:len(suffix)-len(ipSuffix)]
+		case strings.HasSuffix(suffix, modeSuffix) && strings.EqualFold(strings.TrimSpace(value), ModeDHCP):
+			id = suffix[:len(suffix)-len(modeSuffix)]
+		default:
+			continue
+		}
+		if id == "" {
+			continue
+		}
+		if _, ok := macIDs[id]; !ok {
+			guestOnlyIDs[id] = struct{}{}
+		}
+	}
+
+	if len(macIDs) > 0 && len(guestOnlyIDs) > 0 {
+		return errBindingMethodMixed
+	}
+	return nil
+}
+
+// errBindingMethodMixed is returned when Method 1 and Method 2 annotations coexist.
+var errBindingMethodMixed = bindingMethodError(
+	"iprewrite: choose one binding method per VM — either guest interface name + IP " +
+		"(e.g. enp1s0-ip) OR MAC + IP (*-mac with matching *-ip/*-mode); do not mix both",
+)
+
+type bindingMethodError string
+
+func (e bindingMethodError) Error() string { return string(e) }
+
+// HasRewriteRequest reports whether annotations request a rewrite: at least one
+// *-ip value, or *-mode=dhcp (DHCP can omit *-ip).
+func HasRewriteRequest(annotations map[string]string) bool {
+	for key, value := range annotations {
+		if !strings.HasPrefix(key, AnnotationPrefix) || key == AppliedAnnotation {
+			continue
+		}
+		suffix := key[len(AnnotationPrefix):]
+		switch {
+		case strings.HasSuffix(suffix, ipSuffix) && strings.TrimSpace(value) != "":
+			return true
+		case strings.HasSuffix(suffix, modeSuffix) && strings.EqualFold(strings.TrimSpace(value), ModeDHCP):
+			return true
+		}
+	}
+	return false
+}
+
+// IsDHCPOnly reports whether the desired config has no static *-ip addresses
+// (DHCP-only or empty). Used by the applied reconciler stamp policy.
+func IsDHCPOnly(annotations map[string]string) bool {
+	hasDHCP := false
+	for key, value := range annotations {
+		if !strings.HasPrefix(key, AnnotationPrefix) || key == AppliedAnnotation {
+			continue
+		}
+		suffix := key[len(AnnotationPrefix):]
+		if strings.HasSuffix(suffix, ipSuffix) && strings.TrimSpace(value) != "" {
+			return false
+		}
+		if strings.HasSuffix(suffix, modeSuffix) && strings.EqualFold(strings.TrimSpace(value), ModeDHCP) {
+			hasDHCP = true
+		}
+	}
+	return hasDHCP
+}
+
 func annotationsToEnvVars(annotations map[string]string) []corev1.EnvVar {
 	keys := make([]string, 0, len(annotations))
 	for key := range annotations {
@@ -218,15 +374,27 @@ func annotationsToEnvVars(annotations map[string]string) []corev1.EnvVar {
 			envVars = append(envVars, corev1.EnvVar{Name: "IPREWRITE_DNS", Value: value})
 		case strings.HasSuffix(suffix, ipSuffix):
 			name := suffix[:len(suffix)-len(ipSuffix)]
-			envName := "IPREWRITE_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_IP"
-			envVars = append(envVars, corev1.EnvVar{Name: envName, Value: value})
+			envVars = append(envVars, corev1.EnvVar{Name: envName(name, "IP"), Value: value})
+		case strings.HasSuffix(suffix, modeSuffix):
+			name := suffix[:len(suffix)-len(modeSuffix)]
+			envVars = append(envVars, corev1.EnvVar{Name: envName(name, "MODE"), Value: value})
+		case strings.HasSuffix(suffix, macSuffix):
+			name := suffix[:len(suffix)-len(macSuffix)]
+			envVars = append(envVars, corev1.EnvVar{Name: envName(name, "MAC"), Value: value})
+		case strings.HasSuffix(suffix, interfaceSuffix):
+			name := suffix[:len(suffix)-len(interfaceSuffix)]
+			envVars = append(envVars, corev1.EnvVar{Name: envName(name, "INTERFACE"), Value: value})
 		}
 	}
 	return envVars
 }
 
+func envName(id, kind string) string {
+	return "IPREWRITE_" + strings.ToUpper(strings.ReplaceAll(id, "-", "_")) + "_" + kind
+}
+
 // DesiredConfigFingerprint returns a stable SHA-256 hex digest of the desired
-// IP/DNS rewrite annotations (excludes the applied marker itself).
+// rewrite annotations (IP/DNS/mode/mac/interface; excludes the applied marker).
 func DesiredConfigFingerprint(annotations map[string]string) string {
 	lines := make([]string, 0, len(annotations))
 	for key, value := range annotations {
@@ -234,7 +402,7 @@ func DesiredConfigFingerprint(annotations map[string]string) string {
 			continue
 		}
 		suffix := key[len(AnnotationPrefix):]
-		if suffix != dnsSuffix && !strings.HasSuffix(suffix, ipSuffix) {
+		if !fingerprintKey(suffix) {
 			continue
 		}
 		lines = append(lines, key+"="+value)
@@ -242,6 +410,18 @@ func DesiredConfigFingerprint(annotations map[string]string) string {
 	sort.Strings(lines)
 	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
 	return hex.EncodeToString(sum[:])
+}
+
+func fingerprintKey(suffix string) bool {
+	if suffix == dnsSuffix {
+		return true
+	}
+	for _, s := range []string{ipSuffix, modeSuffix, macSuffix, interfaceSuffix} {
+		if strings.HasSuffix(suffix, s) {
+			return true
+		}
+	}
+	return false
 }
 
 func blockModeVolumes(pod *corev1.Pod) map[string]bool {

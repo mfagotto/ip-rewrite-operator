@@ -1,8 +1,12 @@
-# OLM install — CatalogSource + Subscription (lab).
-# Catalog/bundle tags live on the operator image repo (robot cannot create new Quay repos):
-#   bundle:  quay.io/mfagotto/ip-rewrite-operator:bundle-0.2.0
-#   catalog: quay.io/mfagotto/ip-rewrite-operator:catalog-0.2.0
-# After CSV Succeeded, run: ./hack/olm-post-install.sh
+# OLM install — CatalogSource + Subscription (0.2.1).
+# After CSV Succeeded, apply an IPRewriteConfig (manageSCC: true owns the SCC).
+# No post-install script required. Details: docs/olm.md
+#
+# Image defaults: make print-images (segregated -bundle / -catalog repos).
+# For a non-moving install, pin CatalogSource.spec.image to the catalog digest.
+#
+# If Quay repos are private, create a docker-registry pull secret in this
+# namespace and uncomment CatalogSource.spec.secrets below.
 ---
 apiVersion: v1
 kind: Namespace
@@ -15,7 +19,7 @@ metadata:
   name: ip-rewrite-operator
   namespace: ip-rewrite-operator
 spec: {}
-# AllNamespaces — webhook must see virt-launcher pods in targetNamespaces (e.g. vm-net-demo)
+# Empty spec → AllNamespaces (webhook must see virt-launcher pods in targetNamespaces)
 ---
 apiVersion: operators.coreos.com/v1alpha1
 kind: CatalogSource
@@ -24,9 +28,14 @@ metadata:
   namespace: ip-rewrite-operator
 spec:
   sourceType: grpc
-  image: quay.io/mfagotto/ip-rewrite-operator:catalog-0.2.0
+  image: quay.io/mfagotto/ip-rewrite-operator-catalog:0.2.1
   displayName: IP Rewrite Operator
   publisher: mfagotto
+  # secrets:
+  #   - quay-pull
+  updateStrategy:
+    registryPoll:
+      interval: 5m
 ---
 apiVersion: operators.coreos.com/v1alpha1
 kind: Subscription
@@ -39,3 +48,4 @@ spec:
   source: ip-rewrite-operator
   sourceNamespace: ip-rewrite-operator
   installPlanApproval: Automatic
+  startingCSV: ip-rewrite-operator.v0.2.1

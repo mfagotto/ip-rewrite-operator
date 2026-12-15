@@ -7,11 +7,14 @@
 # to the appropriate OS-specific handler (RHEL or Windows).
 #
 # Environment variables (set by mutating webhook from annotations):
-#   IPREWRITE_<IFACE>_IP  - e.g. IPREWRITE_ETH0_IP="10.0.2.100/24;10.0.2.1"
-#   IPREWRITE_DNS         - e.g. IPREWRITE_DNS="10.0.2.10,10.0.2.11"
+#   IPREWRITE_<ID>_IP         - e.g. IPREWRITE_ETH0_IP="10.0.2.100/24;10.0.2.1"
+#   IPREWRITE_<ID>_MODE       - dhcp|static (optional; default static when _IP present)
+#   IPREWRITE_<ID>_MAC        - aa:bb:cc:dd:ee:ff (optional; preferred targeting)
+#   IPREWRITE_<ID>_INTERFACE  - KubeVirt iface name e.g. net1 (logging; MAC preferred)
+#   IPREWRITE_DNS             - e.g. IPREWRITE_DNS="10.0.2.10,10.0.2.11"
 #
 # Exit codes:
-#   0 - Success (or no-op when no IPREWRITE_*_IP vars set)
+#   0 - Success (or no-op when no static IP / mode=dhcp rewrite IDs)
 #   1 - Error (unsupported OS, no boot disk, parse failure, etc.)
 #
 # Handler contract: handlers are sourced (not exec'd) and must use
@@ -44,6 +47,24 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 log_info "IP rewrite entrypoint starting"
 
 # ---------------------------------------------------------------------------
+# Parse IPREWRITE_* environment variables (AC1, AC7)
+# Discovers IDs from *_IP / *_MODE; companions: *_MAC, *_INTERFACE; DNS global.
+# ---------------------------------------------------------------------------
+# shellcheck source=lib-parse-env.sh
+source "${SCRIPT_DIR}/lib-parse-env.sh"
+
+if ! parse_iprewrite_env; then
+    exit 1
+fi
+
+if (( REWRITE_IFACE_COUNT < 1 )); then
+    log_info "No IPREWRITE static IP or mode=dhcp IDs found — no IP rewrite requested"
+    exit 0
+fi
+
+log_info "Found ${REWRITE_IFACE_COUNT} interface rewrite(s)"
+
+# ---------------------------------------------------------------------------
 # Dependency check — fail fast if required tools are missing
 # ---------------------------------------------------------------------------
 for cmd in virt-inspector xmllint; do
@@ -52,90 +73,6 @@ for cmd in virt-inspector xmllint; do
         exit 1
     fi
 done
-
-# ---------------------------------------------------------------------------
-# Parse IPREWRITE_*_IP environment variables (AC1, AC7)
-# ---------------------------------------------------------------------------
-
-# Collect all IPREWRITE_*_IP env vars
-IP_VARS=$(env | grep '^IPREWRITE_.*_IP=' | sort || true)
-
-if [[ -z "${IP_VARS}" ]]; then
-    log_info "No IPREWRITE_*_IP environment variables found — no IP rewrite requested"
-    exit 0
-fi
-
-IP_VAR_COUNT=$(echo "${IP_VARS}" | wc -l)
-log_info "Found ${IP_VAR_COUNT} IP configuration variable(s)"
-
-# trim: strip leading/trailing whitespace from a value
-trim() { local v="$1"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"; printf '%s' "$v"; }
-
-# Parse each IPREWRITE_<IFACE>_IP variable
-REWRITE_IFACE_COUNT=0
-
-while IFS= read -r var; do
-    varname="${var%%=*}"
-    value="${var#*=}"
-
-    # Extract interface name: strip IPREWRITE_ prefix and _IP suffix, lowercase
-    iface="${varname#IPREWRITE_}"
-    iface="${iface%_IP}"
-    iface=$(echo "${iface}" | tr '[:upper:]' '[:lower:]')
-
-    # Validate value format: must contain ';' separator
-    if [[ "${value}" != *";"* ]]; then
-        log_error "Malformed value for ${varname}: missing ';' separator (expected 'IP/PREFIX;GATEWAY', got '${value}')"
-        exit 1
-    fi
-
-    # Split on ';' for address/prefix and gateway
-    addr_part=$(trim "${value%;*}")
-    gateway=$(trim "${value#*;}")
-
-    # Validate address part: must contain '/' separator
-    if [[ "${addr_part}" != *"/"* ]]; then
-        log_error "Malformed value for ${varname}: missing '/' in address (expected 'IP/PREFIX', got '${addr_part}')"
-        exit 1
-    fi
-
-    # Split address on '/' for IP and prefix length
-    ip=$(trim "${addr_part%/*}")
-    prefix=$(trim "${addr_part#*/}")
-
-    # Validate extracted values are non-empty
-    if [[ -z "${ip}" || -z "${prefix}" || -z "${gateway}" ]]; then
-        log_error "Malformed value for ${varname}: empty IP, prefix, or gateway (ip='${ip}', prefix='${prefix}', gateway='${gateway}')"
-        exit 1
-    fi
-
-    # Validate prefix is an integer in 0-32 (10# forces decimal, avoiding octal on leading zeros)
-    if ! [[ "${prefix}" =~ ^[0-9]+$ ]] || (( 10#${prefix} < 0 || 10#${prefix} > 32 )); then
-        log_error "Malformed value for ${varname}: prefix must be an integer 0-32 (got '${prefix}')"
-        exit 1
-    fi
-
-    # Export per-interface config as indexed variables
-    export "REWRITE_IFACE_${REWRITE_IFACE_COUNT}=${iface}"
-    export "REWRITE_IP_${REWRITE_IFACE_COUNT}=${ip}"
-    export "REWRITE_PREFIX_${REWRITE_IFACE_COUNT}=${prefix}"
-    export "REWRITE_GATEWAY_${REWRITE_IFACE_COUNT}=${gateway}"
-
-    log_info "Parsed interface ${iface}: ip=${ip} prefix=${prefix} gateway=${gateway}"
-
-    REWRITE_IFACE_COUNT=$((REWRITE_IFACE_COUNT + 1))
-done <<< "${IP_VARS}"
-
-export REWRITE_IFACE_COUNT
-
-# Parse optional IPREWRITE_DNS
-if [[ -n "${IPREWRITE_DNS:-}" ]]; then
-    export REWRITE_DNS=$(trim "${IPREWRITE_DNS}")
-    log_info "Parsed DNS servers: ${REWRITE_DNS}"
-else
-    export REWRITE_DNS=""
-    log_info "No DNS configuration provided"
-fi
 
 # ---------------------------------------------------------------------------
 # Boot disk scanning (AC2)

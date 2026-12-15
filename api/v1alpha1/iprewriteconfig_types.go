@@ -58,8 +58,9 @@ type IPRewriteConfigSpec struct {
 	// +optional
 	RequestKVMDevice *bool `json:"requestKVMDevice,omitempty"`
 
-	// ManageSCC controls whether the operator creates/updates an SCC for
-	// virt-launcher ServiceAccounts in targetNamespaces.
+	// ManageSCC controls whether the operator creates/updates the
+	// SecurityContextConstraints object and ClusterRole/Binding granting
+	// virt-launcher ServiceAccounts use of that SCC in targetNamespaces.
 	// +kubebuilder:default=true
 	// +optional
 	ManageSCC *bool `json:"manageSCC,omitempty"`

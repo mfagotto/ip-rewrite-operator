@@ -7,10 +7,10 @@ set -euo pipefail
 # using guestfish and Augeas. Supports both ifcfg (Shellvars.lns) and
 # NetworkManager keyfile (NetworkManager.lns) config formats.
 #
-# Declarative annotations win: if the operator is asked to set a static IP
-# on an interface, existing on-disk DHCP (ifcfg BOOTPROTO=dhcp/bootp or
-# NM ipv4.method=auto/dhcp) is converted to static. Gateway and DNS come
-# from the same rewrite inputs.
+# Declarative annotations win:
+#   mode=static — convert on-disk DHCP (BOOTPROTO=dhcp/bootp or NM method=auto/dhcp)
+#                 to static; set IP/prefix/gateway (and optional DNS).
+#   mode=dhcp   — set BOOTPROTO=dhcp / ipv4.method=auto; clear static address fields.
 #
 # Called by entrypoint.sh via 'source'. All configuration is available
 # through exported REWRITE_* environment variables:
@@ -22,12 +22,16 @@ set -euo pipefail
 #   REWRITE_OS_PRODUCT    - Full product name
 #   REWRITE_DNS           - Comma-separated DNS servers (optional)
 #   REWRITE_IFACE_COUNT   - Number of interfaces to configure
-#   REWRITE_IFACE_<N>     - Interface name (e.g., eth0)
-#   REWRITE_IP_<N>        - IP address
-#   REWRITE_PREFIX_<N>    - Prefix length (e.g., 24)
-#   REWRITE_GATEWAY_<N>   - Gateway address
+#   REWRITE_IFACE_<N>     - Logical id / guest name fallback (e.g., eth0)
+#   REWRITE_MODE_<N>      - dhcp|static (default static)
+#   REWRITE_MAC_<N>       - Optional MAC (preferred match over guest name)
+#   REWRITE_KV_INTERFACE_<N> - Optional KubeVirt iface name (logging)
+#   REWRITE_IP_<N>        - IP address (required for static)
+#   REWRITE_PREFIX_<N>    - Prefix length (required for static)
+#   REWRITE_GATEWAY_<N>   - Gateway address (required for static)
 #
 # Interface detection strategies (tried in order):
+#   0. MAC match — NM 802-3-ethernet/mac-address or ifcfg HWADDR
 #   1. NM keyfile — Augeas match on /etc/NetworkManager/system-connections/
 #   2. ifcfg by DEVICE — Augeas match on /etc/sysconfig/network-scripts/ifcfg-*/DEVICE
 #   3. ifcfg by filename — file check for /etc/sysconfig/network-scripts/ifcfg-<iface>
@@ -58,13 +62,28 @@ fi
 
 for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
     iface_var="REWRITE_IFACE_${i}"
+    mode_var="REWRITE_MODE_${i}"
     ip_var="REWRITE_IP_${i}"
     prefix_var="REWRITE_PREFIX_${i}"
     gw_var="REWRITE_GATEWAY_${i}"
 
-    if [[ -z "${!iface_var:-}" || -z "${!ip_var:-}" || -z "${!prefix_var:-}" || -z "${!gw_var:-}" ]]; then
-        log_error "Missing required variables for interface index ${i}: ${iface_var}, ${ip_var}, ${prefix_var}, ${gw_var}"
+    if [[ -z "${!iface_var:-}" ]]; then
+        log_error "Missing required variable for interface index ${i}: ${iface_var}"
         return 1
+    fi
+
+    mode="${!mode_var:-static}"
+    if [[ "${mode}" != "static" && "${mode}" != "dhcp" ]]; then
+        log_error "Invalid ${mode_var}='${mode}': must be dhcp or static"
+        return 1
+    fi
+
+    # mode=dhcp: IP/PREFIX/GATEWAY not required
+    if [[ "${mode}" == "static" ]]; then
+        if [[ -z "${!ip_var:-}" || -z "${!prefix_var:-}" || -z "${!gw_var:-}" ]]; then
+            log_error "Missing required static variables for interface index ${i}: ${ip_var}, ${prefix_var}, ${gw_var}"
+            return 1
+        fi
     fi
 done
 
@@ -92,7 +111,9 @@ log_info "Phase 1: Detecting config format for each interface..."
 
 discovery_commands="aug-init / 0
 aug-match '/files/etc/NetworkManager/system-connections/*/connection/interface-name'
+aug-match '/files/etc/NetworkManager/system-connections/*/802-3-ethernet/mac-address'
 aug-match '/files/etc/sysconfig/network-scripts/ifcfg-*/DEVICE'
+aug-match '/files/etc/sysconfig/network-scripts/ifcfg-*/HWADDR'
 aug-match '/files/etc/sysconfig/network-scripts/ifcfg-*/BOOTPROTO'
 "
 
@@ -118,7 +139,9 @@ log_info "Phase 1: Discovery output received"
 # Parse discovery output into path categories.
 # Filter to lines starting with /files/ to exclude any stray guestfish output.
 nm_paths=()
+nm_mac_paths=()
 ifcfg_device_paths=()
+ifcfg_hwaddr_paths=()
 ifcfg_bootproto_paths=()
 
 while IFS= read -r line; do
@@ -126,30 +149,48 @@ while IFS= read -r line; do
     [[ "${line}" == /files/* ]] || continue
     if [[ "${line}" == */connection/interface-name ]]; then
         nm_paths+=("${line}")
+    elif [[ "${line}" == */802-3-ethernet/mac-address ]]; then
+        nm_mac_paths+=("${line}")
     elif [[ "${line}" == */DEVICE ]]; then
         ifcfg_device_paths+=("${line}")
+    elif [[ "${line}" == */HWADDR ]]; then
+        ifcfg_hwaddr_paths+=("${line}")
     elif [[ "${line}" == */BOOTPROTO ]]; then
         ifcfg_bootproto_paths+=("${line}")
     fi
 done <<< "${discovery_output}"
 
-log_info "  Found ${#nm_paths[@]} NM keyfile(s), ${#ifcfg_device_paths[@]} ifcfg DEVICE(s), ${#ifcfg_bootproto_paths[@]} ifcfg BOOTPROTO(s)"
+log_info "  Found ${#nm_paths[@]} NM iface-name(s), ${#nm_mac_paths[@]} NM mac-address(es), ${#ifcfg_device_paths[@]} ifcfg DEVICE(s), ${#ifcfg_hwaddr_paths[@]} ifcfg HWADDR(s), ${#ifcfg_bootproto_paths[@]} ifcfg BOOTPROTO(s)"
 
 # ---------------------------------------------------------------------------
 # Phase 1b: Resolve values from discovered paths
 # ---------------------------------------------------------------------------
 
 declare -A NM_IFACE_PATHS=()     # iface_name -> augeas file path prefix
+declare -A NM_MAC_PATHS=()       # lowercase mac -> augeas file path prefix
 declare -A IFCFG_IFACE_PATHS=()  # iface_name -> augeas file path prefix
+declare -A IFCFG_MAC_PATHS=()    # lowercase mac -> augeas file path prefix
 declare -A IFCFG_BOOTPROTO=()    # augeas file path prefix -> bootproto value
 declare -A KNOWN_IFCFG_FILES=()  # augeas file path prefix -> 1 (all discovered ifcfg paths)
 
-if (( ${#nm_paths[@]} + ${#ifcfg_device_paths[@]} + ${#ifcfg_bootproto_paths[@]} > 0 )); then
+_rhel_normalize_mac() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+_resolve_path_count=$(( ${#nm_paths[@]} + ${#nm_mac_paths[@]} + ${#ifcfg_device_paths[@]} + ${#ifcfg_hwaddr_paths[@]} + ${#ifcfg_bootproto_paths[@]} ))
+
+if (( _resolve_path_count > 0 )); then
     resolve_commands="aug-init / 0\n"
     for p in "${nm_paths[@]}"; do
         resolve_commands+="aug-get '${p}'\n"
     done
+    for p in "${nm_mac_paths[@]}"; do
+        resolve_commands+="aug-get '${p}'\n"
+    done
     for p in "${ifcfg_device_paths[@]}"; do
+        resolve_commands+="aug-get '${p}'\n"
+    done
+    for p in "${ifcfg_hwaddr_paths[@]}"; do
         resolve_commands+="aug-get '${p}'\n"
     done
     for p in "${ifcfg_bootproto_paths[@]}"; do
@@ -198,6 +239,22 @@ if (( ${#nm_paths[@]} + ${#ifcfg_device_paths[@]} + ${#ifcfg_bootproto_paths[@]}
         val_idx=$((val_idx + 1))
     done
 
+    # Map NM mac-address paths
+    for p in "${nm_mac_paths[@]}"; do
+        mac_val="${resolve_values[${val_idx}]:-}"
+        if [[ -n "${mac_val}" ]]; then
+            mac_key="$(_rhel_normalize_mac "${mac_val}")"
+            file_prefix="${p%/802-3-ethernet/mac-address}"
+            if [[ -n "${NM_MAC_PATHS[${mac_key}]+isset}" ]]; then
+                log_warn "Duplicate NM profiles for MAC '${mac_key}': ${NM_MAC_PATHS[${mac_key}]} and ${file_prefix} — using first"
+            else
+                NM_MAC_PATHS["${mac_key}"]="${file_prefix}"
+                log_info "  NM keyfile: MAC '${mac_key}' at ${file_prefix}"
+            fi
+        fi
+        val_idx=$((val_idx + 1))
+    done
+
     # Map ifcfg DEVICE paths to interface names
     for p in "${ifcfg_device_paths[@]}"; do
         iface_name="${resolve_values[${val_idx}]:-}"
@@ -206,6 +263,19 @@ if (( ${#nm_paths[@]} + ${#ifcfg_device_paths[@]} + ${#ifcfg_bootproto_paths[@]}
             IFCFG_IFACE_PATHS["${iface_name}"]="${file_prefix}"
             KNOWN_IFCFG_FILES["${file_prefix}"]=1
             log_info "  ifcfg: interface '${iface_name}' at ${file_prefix}"
+        fi
+        val_idx=$((val_idx + 1))
+    done
+
+    # Map ifcfg HWADDR paths
+    for p in "${ifcfg_hwaddr_paths[@]}"; do
+        mac_val="${resolve_values[${val_idx}]:-}"
+        if [[ -n "${mac_val}" ]]; then
+            mac_key="$(_rhel_normalize_mac "${mac_val}")"
+            file_prefix="${p%/HWADDR}"
+            IFCFG_MAC_PATHS["${mac_key}"]="${file_prefix}"
+            KNOWN_IFCFG_FILES["${file_prefix}"]=1
+            log_info "  ifcfg: MAC '${mac_key}' at ${file_prefix}"
         fi
         val_idx=$((val_idx + 1))
     done
@@ -225,34 +295,85 @@ fi
 # ---------------------------------------------------------------------------
 
 declare -a IFACE_NAMES=()
-declare -a IFACE_FORMATS=()    # "nm" or "ifcfg"
+declare -a IFACE_FORMATS=()    # "nm", "ifcfg", or "nm_create"
 declare -a IFACE_AUG_PATHS=()  # Augeas file path prefix
+declare -a IFACE_MODES=()      # dhcp|static
+
+_rhel_log_ifcfg_mode_transition() {
+    local target_iface="$1"
+    local aug_path="$2"
+    local mode="$3"
+    local bootproto="${IFCFG_BOOTPROTO[${aug_path}]:-}"
+    if [[ "${mode}" == "static" && ( "${bootproto}" == "dhcp" || "${bootproto}" == "bootp" ) ]]; then
+        log_info "  Interface '${target_iface}': ifcfg BOOTPROTO=${bootproto} — will convert to static (declarative reIP wins)"
+    elif [[ "${mode}" == "dhcp" && "${bootproto}" != "dhcp" && "${bootproto}" != "bootp" && -n "${bootproto}" ]]; then
+        log_info "  Interface '${target_iface}': ifcfg BOOTPROTO=${bootproto} — will convert to dhcp (declarative reIP wins)"
+    fi
+}
 
 for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
     iface_var="REWRITE_IFACE_${i}"
+    mode_var="REWRITE_MODE_${i}"
+    mac_var="REWRITE_MAC_${i}"
+    kv_var="REWRITE_KV_INTERFACE_${i}"
     target_iface="${!iface_var}"
+    target_mode="${!mode_var:-static}"
+    target_mac="${!mac_var:-}"
+    kv_iface="${!kv_var:-}"
+
+    if [[ -n "${kv_iface}" ]]; then
+        log_info "  Interface '${target_iface}': KubeVirt iface=${kv_iface} (logging; MAC preferred when set)"
+    fi
 
     format=""
     aug_path=""
 
-    # Strategy 1: Check NM keyfile (preferred, works for RHEL 8/9/10)
-    if [[ -n "${NM_IFACE_PATHS[${target_iface}]+isset}" ]]; then
+    # Strategy 0: MAC match (HWADDR / mac-address) — Method 2 binding
+    if [[ -n "${target_mac}" ]]; then
+        mac_key="$(_rhel_normalize_mac "${target_mac}")"
+        if [[ -n "${NM_MAC_PATHS[${mac_key}]+isset}" ]]; then
+            format="nm"
+            aug_path="${NM_MAC_PATHS[${mac_key}]}"
+            log_info "  Interface '${target_iface}': matched NM keyfile by MAC ${mac_key} at ${aug_path}"
+        elif [[ -n "${IFCFG_MAC_PATHS[${mac_key}]+isset}" ]]; then
+            aug_path="${IFCFG_MAC_PATHS[${mac_key}]}"
+            _rhel_log_ifcfg_mode_transition "${target_iface}" "${aug_path}" "${target_mode}"
+            format="ifcfg"
+            log_info "  Interface '${target_iface}': matched ifcfg by HWADDR ${mac_key} at ${aug_path}"
+        else
+            # Method 2: do not treat <id> as a guest device name (nic0 ≠ eth0).
+            # Fall through to Strategy 4 nm_create with mac-address only.
+            log_info "  Interface '${target_iface}': MAC ${mac_key} not on disk yet — will nm_create by MAC"
+        fi
+    fi
+
+    # Strategy 1: Check NM keyfile by interface-name (Method 1: guest OS name)
+    if [[ -z "${format}" && -z "${target_mac}" && -n "${NM_IFACE_PATHS[${target_iface}]+isset}" ]]; then
         format="nm"
         aug_path="${NM_IFACE_PATHS[${target_iface}]}"
         log_info "  Interface '${target_iface}': matched NM keyfile at ${aug_path}"
-
-    # Strategy 2: Check ifcfg by DEVICE field (handles DEVICE != filename)
-    elif [[ -n "${IFCFG_IFACE_PATHS[${target_iface}]+isset}" ]]; then
-        aug_path="${IFCFG_IFACE_PATHS[${target_iface}]}"
-        bootproto="${IFCFG_BOOTPROTO[${aug_path}]:-}"
-        if [[ "${bootproto}" == "dhcp" || "${bootproto}" == "bootp" ]]; then
-            log_info "  Interface '${target_iface}': ifcfg BOOTPROTO=${bootproto} — will convert to static (declarative reIP wins)"
+        # After Method 2, a MAC-bound keyfile (e.g. nic0.nmconnection) often remains.
+        # NM activates the MAC profile over a name-only eth0.nmconnection — sync both when
+        # exactly one MAC-bound ethernet profile exists (typical single-NIC guest).
+        if (( ${#NM_MAC_PATHS[@]} == 1 )); then
+            for mac_key in "${!NM_MAC_PATHS[@]}"; do
+                sib="${NM_MAC_PATHS[${mac_key}]}"
+                if [[ "${sib}" != "${aug_path}" ]]; then
+                    aug_path="${aug_path} ${sib}"
+                    log_info "  Interface '${target_iface}': also syncing MAC-bound keyfile at ${sib} (dual-profile)"
+                fi
+            done
         fi
+
+    # Strategy 2: Check ifcfg by DEVICE field (Method 1 only)
+    elif [[ -z "${format}" && -z "${target_mac}" && -n "${IFCFG_IFACE_PATHS[${target_iface}]+isset}" ]]; then
+        aug_path="${IFCFG_IFACE_PATHS[${target_iface}]}"
+        _rhel_log_ifcfg_mode_transition "${target_iface}" "${aug_path}" "${target_mode}"
         format="ifcfg"
         log_info "  Interface '${target_iface}': matched ifcfg (DEVICE) at ${aug_path}"
 
-    else
-        # Strategy 3: Check ifcfg by filename convention (ifcfg-<iface>)
+    elif [[ -z "${format}" && -z "${target_mac}" ]]; then
+        # Strategy 3: Check ifcfg by filename convention (ifcfg-<iface>) — Method 1 only
         candidate_path="/files/etc/sysconfig/network-scripts/ifcfg-${target_iface}"
 
         # If this path was discovered with a different DEVICE, skip it
@@ -277,10 +398,8 @@ for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
                 : > "${GF_STDERR}"
 
                 if (( bp_rc == 0 )); then
-                    bp_val="${bp_output}"
-                    if [[ "${bp_val}" == "dhcp" || "${bp_val}" == "bootp" ]]; then
-                        log_info "  Interface '${target_iface}': ifcfg BOOTPROTO=${bp_val} — will convert to static (declarative reIP wins)"
-                    fi
+                    IFCFG_BOOTPROTO["${candidate_path}"]="${bp_output}"
+                    _rhel_log_ifcfg_mode_transition "${target_iface}" "${candidate_path}" "${target_mode}"
                 fi
 
                 format="ifcfg"
@@ -288,6 +407,17 @@ for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
                 log_info "  Interface '${target_iface}': matched ifcfg (filename convention) at ${aug_path}"
             fi
         fi
+    fi
+
+    # Strategy 1b: Method 1 when disk only has a MAC-bound profile (common after Method 2).
+    # Prefer rewriting that profile over nm_create — otherwise NM keeps the MAC profile's IP
+    # and ignores a newly created interface-name keyfile.
+    if [[ -z "${format}" && -z "${target_mac}" && ${#NM_MAC_PATHS[@]} -eq 1 ]]; then
+        for mac_key in "${!NM_MAC_PATHS[@]}"; do
+            format="nm"
+            aug_path="${NM_MAC_PATHS[${mac_key}]}"
+            log_info "  Interface '${target_iface}': Method 1 using sole MAC-bound keyfile at ${aug_path} (mac=${mac_key})"
+        done
     fi
 
     # Strategy 4: Create a new NM keyfile from scratch (RHEL 8+)
@@ -310,6 +440,7 @@ for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
     IFACE_NAMES+=("${target_iface}")
     IFACE_FORMATS+=("${format}")
     IFACE_AUG_PATHS+=("${aug_path}")
+    IFACE_MODES+=("${target_mode}")
 done
 
 # ---------------------------------------------------------------------------
@@ -329,28 +460,54 @@ for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
     fi
 
     iface_var="REWRITE_IFACE_${i}"
+    mac_var="REWRITE_MAC_${i}"
     ip_var="REWRITE_IP_${i}"
     prefix_var="REWRITE_PREFIX_${i}"
     gw_var="REWRITE_GATEWAY_${i}"
 
     target_iface="${!iface_var}"
-    target_ip="${!ip_var}"
-    target_prefix="${!prefix_var}"
-    target_gw="${!gw_var}"
+    target_mode="${IFACE_MODES[${i}]}"
+    target_mac="${!mac_var:-}"
+    target_ip="${!ip_var:-}"
+    target_prefix="${!prefix_var:-}"
+    target_gw="${!gw_var:-}"
 
-    log_info "  Creating NM keyfile for '${target_iface}': ${target_ip}/${target_prefix} gw ${target_gw}"
+    if [[ "${target_mode}" == "dhcp" ]]; then
+        log_info "  Creating NM keyfile for '${target_iface}': mode=dhcp (method=auto)"
+    else
+        log_info "  Creating NM keyfile for '${target_iface}': ${target_ip}/${target_prefix} gw ${target_gw}"
+    fi
 
-    # Build NM keyfile content
+    # Build NM keyfile content.
+    # When a MAC is set, do NOT pin interface-name — NM requires both to match, and
+    # the logical rewrite id (e.g. nic0) is not the guest NIC name (eth0/enp*).
+    # Match by mac-address only so nm_create works on blank goldens.
     nm_keyfile_content="[connection]
 id=${target_iface}
 type=ethernet
-interface-name=${target_iface}
 autoconnect=true
 autoconnect-priority=1
+"
+    if [[ -n "${target_mac}" ]]; then
+        nm_keyfile_content+="
+[802-3-ethernet]
+mac-address=${target_mac}
+"
+    else
+        nm_keyfile_content+="interface-name=${target_iface}
+"
+    fi
 
+    if [[ "${target_mode}" == "dhcp" ]]; then
+        nm_keyfile_content+="
+[ipv4]
+method=auto"
+    else
+        nm_keyfile_content+="
 [ipv4]
 method=manual
 address1=${target_ip}/${target_prefix},${target_gw}"
+    fi
 
     # DNS (optional) — semicolon-separated with trailing semicolon
     if [[ -n "${REWRITE_DNS:-}" ]]; then
@@ -381,12 +538,17 @@ done
 if [[ ${#NM_CREATE_FILES[@]} -gt 0 ]]; then
     log_info "Phase 2a: Uploading ${#NM_CREATE_FILES[@]} new NM keyfile(s) to disk..."
 
+    # guestfish upload creates unlabeled files; under SELINUX=enforcing, NM keyfiles
+    # must be NetworkManager_etc_rw_t (matches /etc/NetworkManager/system-connections fcontext).
+    # guestfish API: setxattr xattr val vallen path
+    NM_SELINUX_CTX="system_u:object_r:NetworkManager_etc_rw_t:s0"
     upload_cmds=""
     for entry in "${NM_CREATE_FILES[@]}"; do
         local_file="${entry%%:*}"
         guest_path="${entry#*:}"
         upload_cmds+="upload '${local_file}' '${guest_path}'\n"
         upload_cmds+="chmod 0600 '${guest_path}'\n"
+        upload_cmds+="setxattr security.selinux '${NM_SELINUX_CTX}' ${#NM_SELINUX_CTX} '${guest_path}'\n"
     done
 
     upload_output=""
@@ -422,9 +584,10 @@ for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
     gw_var="REWRITE_GATEWAY_${i}"
 
     target_iface="${!iface_var}"
-    target_ip="${!ip_var}"
-    target_prefix="${!prefix_var}"
-    target_gw="${!gw_var}"
+    target_mode="${IFACE_MODES[${i}]}"
+    target_ip="${!ip_var:-}"
+    target_prefix="${!prefix_var:-}"
+    target_gw="${!gw_var:-}"
     aug_path="${IFACE_AUG_PATHS[${i}]}"
     format="${IFACE_FORMATS[${i}]}"
 
@@ -434,63 +597,117 @@ for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
     fi
 
     has_augeas_changes=true
-    log_info "  Rewriting interface '${target_iface}' (${format}): ${target_ip}/${target_prefix} gw ${target_gw}"
+    if [[ "${target_mode}" == "dhcp" ]]; then
+        log_info "  Rewriting interface '${target_iface}' (${format}): mode=dhcp"
+    else
+        log_info "  Rewriting interface '${target_iface}' (${format}): ${target_ip}/${target_prefix} gw ${target_gw}"
+    fi
 
+    # Method 1 may sync a sibling MAC-bound keyfile (space-separated aug paths).
+    # shellcheck disable=SC2206
+    aug_path_list=(${aug_path})
+    for aug_path in "${aug_path_list[@]}"; do
     if [[ "${format}" == "ifcfg" ]]; then
-        # Set primary IP fields
-        gf_commands+="aug-set '${aug_path}/IPADDR' '${target_ip}'\n"
-        gf_commands+="aug-set '${aug_path}/PREFIX' '${target_prefix}'\n"
-        gf_commands+="aug-set '${aug_path}/GATEWAY' '${target_gw}'\n"
-        gf_commands+="aug-set '${aug_path}/BOOTPROTO' 'none'\n"
+        if [[ "${target_mode}" == "dhcp" ]]; then
+            gf_commands+="aug-set '${aug_path}/BOOTPROTO' 'dhcp'\n"
+            # Clear static IP fields
+            gf_commands+="aug-rm '${aug_path}/IPADDR'\n"
+            gf_commands+="aug-rm '${aug_path}/PREFIX'\n"
+            gf_commands+="aug-rm '${aug_path}/GATEWAY'\n"
+            gf_commands+="aug-rm '${aug_path}/NETMASK'\n"
+            gf_commands+="aug-rm '${aug_path}/IPADDR0'\n"
+            gf_commands+="aug-rm '${aug_path}/PREFIX0'\n"
+            gf_commands+="aug-rm '${aug_path}/GATEWAY0'\n"
+        else
+            # Set primary IP fields (DHCP → static conversion)
+            gf_commands+="aug-set '${aug_path}/IPADDR' '${target_ip}'\n"
+            gf_commands+="aug-set '${aug_path}/PREFIX' '${target_prefix}'\n"
+            gf_commands+="aug-set '${aug_path}/GATEWAY' '${target_gw}'\n"
+            gf_commands+="aug-set '${aug_path}/BOOTPROTO' 'none'\n"
 
-        # Clear stale NETMASK (conflicts with PREFIX)
-        gf_commands+="aug-rm '${aug_path}/NETMASK'\n"
+            # Clear stale NETMASK (conflicts with PREFIX)
+            gf_commands+="aug-rm '${aug_path}/NETMASK'\n"
 
-        # Clear numbered variants (IPADDR0/PREFIX0/GATEWAY0 conflict with unnumbered)
-        gf_commands+="aug-rm '${aug_path}/IPADDR0'\n"
-        gf_commands+="aug-rm '${aug_path}/PREFIX0'\n"
-        gf_commands+="aug-rm '${aug_path}/GATEWAY0'\n"
+            # Clear numbered variants (IPADDR0/PREFIX0/GATEWAY0 conflict with unnumbered)
+            gf_commands+="aug-rm '${aug_path}/IPADDR0'\n"
+            gf_commands+="aug-rm '${aug_path}/PREFIX0'\n"
+            gf_commands+="aug-rm '${aug_path}/GATEWAY0'\n"
+        fi
 
-        # DNS (optional) — individual DNS1, DNS2, ... fields
+        # DNS: set when REWRITE_DNS provided; clear DNS* when switching to dhcp without DNS
         if [[ -n "${REWRITE_DNS:-}" ]]; then
             IFS=',' read -ra dns_servers <<< "${REWRITE_DNS}"
             for ((d = 0; d < ${#dns_servers[@]}; d++)); do
                 dns_idx=$((d + 1))
                 gf_commands+="aug-set '${aug_path}/DNS${dns_idx}' '${dns_servers[${d}]}'\n"
             done
-            # Clear stale DNS slots beyond what we set
             for ((d = ${#dns_servers[@]} + 1; d <= 10; d++)); do
+                gf_commands+="aug-rm '${aug_path}/DNS${d}'\n"
+            done
+        elif [[ "${target_mode}" == "dhcp" ]]; then
+            for ((d = 1; d <= 10; d++)); do
                 gf_commands+="aug-rm '${aug_path}/DNS${d}'\n"
             done
         fi
 
     elif [[ "${format}" == "nm" ]]; then
-        # Set method and combined address1 (IP/prefix,gateway)
-        gf_commands+="aug-set '${aug_path}/ipv4/method' 'manual'\n"
-        gf_commands+="aug-set '${aug_path}/ipv4/address1' '${target_ip}/${target_prefix},${target_gw}'\n"
+        if [[ "${target_mode}" == "dhcp" ]]; then
+            gf_commands+="aug-set '${aug_path}/ipv4/method' 'auto'\n"
+            gf_commands+="aug-rm '${aug_path}/ipv4/address1'\n"
+            gf_commands+="aug-rm '${aug_path}/ipv4/gateway'\n"
+            gf_commands+="aug-rm '${aug_path}/ipv4/route1'\n"
+            if [[ -n "${REWRITE_DNS:-}" ]]; then
+                dns_value="${REWRITE_DNS//,/;}"
+                dns_value="${dns_value};"
+                gf_commands+="aug-set '${aug_path}/ipv4/dns' '${dns_value}'\n"
+            else
+                gf_commands+="aug-rm '${aug_path}/ipv4/dns'\n"
+            fi
+        else
+            # Set method and combined address1 (IP/prefix,gateway)
+            gf_commands+="aug-set '${aug_path}/ipv4/method' 'manual'\n"
+            gf_commands+="aug-set '${aug_path}/ipv4/address1' '${target_ip}/${target_prefix},${target_gw}'\n"
 
-        # Clear standalone gateway key (would override address1 combined form)
-        gf_commands+="aug-rm '${aug_path}/ipv4/gateway'\n"
-        # Clear stale route1 if present
-        gf_commands+="aug-rm '${aug_path}/ipv4/route1'\n"
+            # Clear standalone gateway key (would override address1 combined form)
+            gf_commands+="aug-rm '${aug_path}/ipv4/gateway'\n"
+            # Clear stale route1 if present
+            gf_commands+="aug-rm '${aug_path}/ipv4/route1'\n"
 
-        # DNS (optional) — semicolon-separated with trailing semicolon
-        if [[ -n "${REWRITE_DNS:-}" ]]; then
-            dns_value="${REWRITE_DNS//,/;}"
-            dns_value="${dns_value};"
-            gf_commands+="aug-set '${aug_path}/ipv4/dns' '${dns_value}'\n"
+            # DNS (optional) — semicolon-separated with trailing semicolon
+            if [[ -n "${REWRITE_DNS:-}" ]]; then
+                dns_value="${REWRITE_DNS//,/;}"
+                dns_value="${dns_value};"
+                gf_commands+="aug-set '${aug_path}/ipv4/dns' '${dns_value}'\n"
+            fi
         fi
     fi
+    done
 done
 
 if [[ "${has_augeas_changes}" == "true" ]]; then
     gf_commands+="aug-save\n"
 
-    # chmod 0600 on modified NM keyfiles (NetworkManager ignores files without 0600)
+    # chmod 0600 on modified NM keyfiles (NetworkManager ignores files without 0600).
+    # Also (re)apply SELinux type: unlabeled uploads or prior rewrites without labels
+    # leave keyfiles without security.selinux; enforcing guests need NetworkManager_etc_rw_t.
+    # ifcfg in-place Augeas edits normally keep net_conf_t; set explicitly for consistency.
+    # guestfish API: setxattr xattr val vallen path
+    NM_SELINUX_CTX="system_u:object_r:NetworkManager_etc_rw_t:s0"
+    IFCFG_SELINUX_CTX="system_u:object_r:net_conf_t:s0"
     for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
         if [[ "${IFACE_FORMATS[${i}]}" == "nm" ]]; then
-            fs_path="${IFACE_AUG_PATHS[${i}]#/files}"
-            gf_commands+="chmod 0600 '${fs_path}'\n"
+            # shellcheck disable=SC2206
+            for one_aug in ${IFACE_AUG_PATHS[${i}]}; do
+                fs_path="${one_aug#/files}"
+                gf_commands+="chmod 0600 '${fs_path}'\n"
+                gf_commands+="setxattr security.selinux '${NM_SELINUX_CTX}' ${#NM_SELINUX_CTX} '${fs_path}'\n"
+            done
+        elif [[ "${IFACE_FORMATS[${i}]}" == "ifcfg" ]]; then
+            # shellcheck disable=SC2206
+            for one_aug in ${IFACE_AUG_PATHS[${i}]}; do
+                fs_path="${one_aug#/files}"
+                gf_commands+="setxattr security.selinux '${IFCFG_SELINUX_CTX}' ${#IFCFG_SELINUX_CTX} '${fs_path}'\n"
+            done
         fi
     done
 
@@ -531,10 +748,14 @@ if (( ${REWRITE_OS_MAJOR:-0} >= 8 )); then
     CLOUD_GUEST_PATH="/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg"
     log_info "Phase 3: Disabling cloud-init network management (${CLOUD_GUEST_PATH})"
 
+    CLOUD_SELINUX_CTX="system_u:object_r:etc_t:s0"
     cloud_cmds=""
     cloud_cmds+="mkdir-p /etc/cloud/cloud.cfg.d\n"
     cloud_cmds+="upload '${CLOUD_DISABLE_FILE}' '${CLOUD_GUEST_PATH}'\n"
     cloud_cmds+="chmod 0644 '${CLOUD_GUEST_PATH}'\n"
+    # Stock cloud.cfg.d files are etc_t; unlabeled drop-ins are avoidable noise under enforcing.
+    # guestfish API: setxattr xattr val vallen path
+    cloud_cmds+="setxattr security.selinux '${CLOUD_SELINUX_CTX}' ${#CLOUD_SELINUX_CTX} '${CLOUD_GUEST_PATH}'\n"
 
     # Wipe all cloud-init state so it starts fresh and honors the disable file.
     # Without this, cloud-init replays cached network config from /var/lib/cloud/seed/
@@ -567,10 +788,15 @@ for ((i = 0; i < REWRITE_IFACE_COUNT; i++)); do
     prefix_var="REWRITE_PREFIX_${i}"
     gw_var="REWRITE_GATEWAY_${i}"
     fmt="${IFACE_FORMATS[${i}]}"
+    mode="${IFACE_MODES[${i}]}"
     if [[ "${fmt}" == "nm_create" ]]; then
         fmt="nm (created)"
     fi
-    log_info "  Updated: ${!iface_var} → ${!ip_var}/${!prefix_var} gw ${!gw_var} (${fmt})"
+    if [[ "${mode}" == "dhcp" ]]; then
+        log_info "  Updated: ${!iface_var} → dhcp (${fmt})"
+    else
+        log_info "  Updated: ${!iface_var} → ${!ip_var}/${!prefix_var} gw ${!gw_var} (${fmt})"
+    fi
 done
 
 if [[ -n "${REWRITE_DNS:-}" ]]; then

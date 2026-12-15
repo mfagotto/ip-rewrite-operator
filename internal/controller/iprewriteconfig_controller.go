@@ -13,6 +13,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -28,7 +29,7 @@ const (
 	sccClusterRoleName = "ip-rewrite-operator-scc"
 )
 
-// IPRewriteConfigReconciler reconciles IPRewriteConfig (SCC bindings for target namespaces).
+// IPRewriteConfigReconciler reconciles IPRewriteConfig (SCC object + bindings).
 type IPRewriteConfigReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -36,8 +37,9 @@ type IPRewriteConfigReconciler struct {
 
 // +kubebuilder:rbac:groups=iprewrite.reip.io,resources=iprewriteconfigs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=iprewrite.reip.io,resources=iprewriteconfigs/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=security.openshift.io,resources=securitycontextconstraints,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=security.openshift.io,resources=securitycontextconstraints,verbs=list;watch;create
+// +kubebuilder:rbac:groups=security.openshift.io,resources=securitycontextconstraints,resourceNames=ip-rewrite-operator,verbs=get;update;patch;delete;use
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings,verbs=get;list;watch;create;update;patch;delete
 
 func (r *IPRewriteConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -59,6 +61,10 @@ func (r *IPRewriteConfigReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	}
 
+	if err := r.reconcileSCCObject(ctx, cfg); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	saNames := cfg.Spec.VirtLauncherServiceAccountNames
 	if len(saNames) == 0 {
 		saNames = []string{"default"}
@@ -72,13 +78,13 @@ func (r *IPRewriteConfigReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// Admins may still list namespaces in targetNamespaces for SCC subjects only,
 	// or manage SCC bindings out of band.
 	if mode == iprewritev1alpha1.TargetNamespaceModeAll && len(cfg.Spec.TargetNamespaces) == 0 {
-		logger.Info("targetNamespaceMode=All with empty targetNamespaces; skipping SCC subject auto-bind (manage SCC out of band or list NS for bindings only)")
+		logger.Info("targetNamespaceMode=All with empty targetNamespaces; SCC object reconciled, skipping subject auto-bind")
 		return ctrl.Result{}, nil
 	}
 
 	namespaces := cfg.Spec.TargetNamespaces
 	if len(namespaces) == 0 {
-		logger.Info("No targetNamespaces configured for SCC bindings")
+		logger.Info("No targetNamespaces configured for SCC bindings; SCC object reconciled")
 		return ctrl.Result{}, nil
 	}
 
@@ -137,8 +143,47 @@ func (r *IPRewriteConfigReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	logger.Info("Reconciled SCC bindings", "namespaces", namespaces, "serviceAccounts", saNames)
+	logger.Info("Reconciled SCC object and bindings", "namespaces", namespaces, "serviceAccounts", saNames)
 	return ctrl.Result{}, nil
+}
+
+func (r *IPRewriteConfigReconciler) reconcileSCCObject(ctx context.Context, cfg *iprewritev1alpha1.IPRewriteConfig) error {
+	want := desiredSCC()
+	scc := &unstructured.Unstructured{}
+	scc.SetGroupVersionKind(want.GroupVersionKind())
+	scc.SetName(sccName)
+
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, scc, func() error {
+		// Preserve resourceVersion / uid / generation via existing ObjectMeta;
+		// overlay desired spec fields and owned labels/annotations.
+		scc.SetLabels(want.GetLabels())
+		anns := scc.GetAnnotations()
+		if anns == nil {
+			anns = map[string]string{}
+		}
+		for k, v := range want.GetAnnotations() {
+			anns[k] = v
+		}
+		scc.SetAnnotations(anns)
+
+		for _, key := range []string{
+			"allowedCapabilities", "volumes",
+			"allowHostDirVolumePlugin", "allowHostNetwork", "allowHostPorts",
+			"allowHostPID", "allowHostIPC", "allowPrivilegedContainer",
+			"allowPrivilegeEscalation", "readOnlyRootFilesystem",
+			"runAsUser", "seLinuxContext", "fsGroup", "supplementalGroups",
+			"seccompProfiles", "users",
+		} {
+			if v, found, _ := unstructured.NestedFieldNoCopy(want.Object, key); found {
+				_ = unstructured.SetNestedField(scc.Object, v, key)
+			}
+		}
+		return controllerutil.SetControllerReference(cfg, scc, r.Scheme)
+	})
+	if err != nil {
+		return fmt.Errorf("reconcile SCC %s: %w", sccName, err)
+	}
+	return nil
 }
 
 // SetupWithManager registers the controller.
