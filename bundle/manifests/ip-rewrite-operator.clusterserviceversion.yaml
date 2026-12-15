@@ -50,6 +50,7 @@ spec:
   minKubeVersion: 1.28.0
   maintainers:
     - name: mfagotto
+      email: mfagotto@users.noreply.github.com
   provider:
     name: mfagotto
   links:
