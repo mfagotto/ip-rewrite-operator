@@ -1,4 +1,4 @@
-# OLM bundle — 0.2.1 (OpenShift 4.22)
+# OLM bundle — 0.2.1 (OpenShift 4.22 · lab-validated 5.0.6)
 
 Maintainer / packaging notes for the Operator Lifecycle Manager bundle for **version 0.2.1**.  
 **Install:** [examples/olm-subscription.yaml](../examples/olm-subscription.yaml) → apply an `IPRewriteConfig` · **end-user overview:** [user-guide.md](user-guide.md) · **release notes:** [CHANGELOG.md](../CHANGELOG.md).
@@ -9,7 +9,7 @@ Maintainer / packaging notes for the Operator Lifecycle Manager bundle for **ver
 | Channel | `alpha` |
 | CSV | `ip-rewrite-operator.v0.2.1` (replaces `ip-rewrite-operator.v0.2.0`) |
 | Install modes | `OwnNamespace`, `SingleNamespace`, **`AllNamespaces`** (webhook must see virt-launcher pods outside the operator namespace). `MultiNamespace` is not supported. |
-| OpenShift versions | `com.redhat.openshift.versions: v4.22` |
+| OpenShift versions | `com.redhat.openshift.versions: v4.22-v5.0` — **4.22** documented; **5.0.6** lab-validated ([test record](test-records/beta-0.2.1-ocp5.0.6.md)). Prefer a **digest-pinned custom CatalogSource** on 5.x until OperatorHub listing covers that range. |
 
 ## Production install (no post-install script)
 

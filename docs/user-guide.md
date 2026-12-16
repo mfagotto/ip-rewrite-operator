@@ -17,13 +17,13 @@ How it works: [architecture.md](architecture.md).
 
 ## 1. Prerequisites
 
-- OpenShift **4.22** with OpenShift Virtualization (KubeVirt + CDI)
+- OpenShift **4.22** with OpenShift Virtualization (KubeVirt + CDI) — primary documented target  
+**Also lab-validated on OpenShift 5.0.6** (OpenShift Virtualization 5.0.1) for OLM install + Method 2 static rewrite on RHEL 10 over secondary Layer2 CUDN; see [test-records/beta-0.2.1-ocp5.0.6.md](test-records/beta-0.2.1-ocp5.0.6.md). Until OperatorHub metadata is the install path on 5.x, use a **custom CatalogSource** ([examples/olm-subscription.yaml](../examples/olm-subscription.yaml)).
 - Cluster rights to create namespaces, CRDs, ClusterRoles, SCCs, and MutatingWebhookConfigurations (or an admin who installs the operator for you)
 - Network reachability to Quay for the images above. The published `mfagotto/ip-rewrite-operator` tags are **public** — no pull secret is required. Use a docker-registry pull secret only if you mirror to a **private** registry or lock the Quay repo down later.
 - A namespace for workload VMs
 - PVC-backed VM root disks
-- Supported guests: **RHEL 7–10**, **Windows Server 2016–2025** / Windows 11  
-  CentOS Stream guests are **not** supported
+- Tested guests: **RHEL 8–10**, **Windows Server 2016–2025** / Windows 11
 
 ---
 
@@ -58,29 +58,22 @@ If you also installed via OLM, remove the Subscription / CSV first so the two pa
 
 ---
 
-## 3. Install with OLM
+## 3. Install with OLM (Preferred)
 
 Use this path when you want the operator under **Operators → Installed Operators**.
 
 1. Ensure no kustomize install is still running (`oc delete -k config/` if needed).
 2. Apply the CatalogSource and Subscription:
-
    ```bash
-   oc apply -f examples/olm-subscription.yaml
+     oc apply -f examples/olm-subscription.yaml
    ```
-
 3. Wait until the catalog is ready and the CSV succeeds:
-
    ```bash
-   oc -n ip-rewrite-operator get catalogsource ip-rewrite-operator
-   oc -n ip-rewrite-operator get csv
+     oc -n ip-rewrite-operator get catalogsource ip-rewrite-operator
+     oc -n ip-rewrite-operator get csv
    ```
-
-4. Apply an `IPRewriteConfig` (console **Create instance**, or e.g. `oc apply -f config/samples/iprewrite_v1alpha1_iprewriteconfig.yaml` and edit `targetNamespaces`). With `manageSCC: true`, the operator creates/reconciles the SCC — no post-install script.
-
+4. Apply an `IPRewriteConfig` (console **Create instance**, or e.g. `oc apply -f config/samples/iprewrite_v1alpha1_iprewriteconfig.yaml` and edit `targetNamespaces`). With `manageSCC: true`, the operator creates/reconciles the SCC 
 5. In the console: **Installed Operators** → **IP Rewrite Operator**.
-
-Publishing bundle/catalog images is a **maintainer** task: [olm.md](olm.md).
 
 ---
 
@@ -137,7 +130,7 @@ Kustomize installs use OpenShift Service CA (`secret/ip-rewrite-operator-webhook
 
 ## 5. Opt in a VirtualMachine
 
-Put labels and annotations on **`spec.template.metadata`** so KubeVirt copies them onto the virt-launcher pod.
+Put labels and annotations on `spec.template.metadata` so KubeVirt copies them onto the virt-launcher pod.
 
 | Kind | Key | Example |
 |------|-----|---------|
@@ -197,7 +190,7 @@ Caveat: guest names differ by OS/version (`eth0` vs `enp1s0`). Fine when the ima
 
 For disaster recovery and cold-site restore, the **MAC does not change** when you only change IP annotations or claims. Pin the MAC and bind L3 to it so you are independent of what RHEL 8/9/10 (or Windows) calls the device.
 
-**Advice:** For DR-ready VMs, **pin `macAddress` on the KubeVirt interface** in the VirtualMachine spec and use that same value in `*-mac`. Do not rely on “first boot rewrote the VM YAML with a MAC” — KubeVirt assigns the live MAC on the **VMI**; the VirtualMachine object is not always updated.
+**Advice:** For DR-ready VMs, **pin** `macAddress` **on the KubeVirt interface** in the VirtualMachine spec and use that same value in `*-mac`. Do not rely on “first boot rewrote the VM YAML with a MAC” — KubeVirt assigns the live MAC on the **VMI**; the VirtualMachine object is not always updated.
 
 ```yaml
 spec:
@@ -233,7 +226,7 @@ oc get vmi <vm-name> -n <namespace> \
 | Only `*-mac` + `*-ip` / `*-mode` (Method 2) | Yes |
 | Both Method 1 guest-name keys **and** `*-mac` on the same VM | **No** — choose one method |
 
-Webhook enforcement of that exclusivity may land with the Claim/API hardening; until then, treat it as a **hard admin/GitOps rule**.
+The webhook **Denies** virt-launcher admission when Method 1 and Method 2 annotations are mixed on the same pod template (documented exclusivity message). Do not rely on GitOps alone — mixed YAML fails create/update of the launcher pod.
 
 Do **not** also set the same static address in CloudInit `networkData` — that races with offline rewrite. CloudInit `userData` (hostname, scripts) is fine.
 

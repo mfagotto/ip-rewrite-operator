@@ -2,7 +2,8 @@
 
 Rewrite static guest IPv4 (and optional DNS) on OpenShift Virtualization VMs **before the guest boots**. A mutating webhook injects a libguestfs init container that edits the root disk offline. This is **not** CloudInit-based reIP.
 
-**Version:** 0.2.1 (beta) · OpenShift **4.22** / OpenShift Virtualization  
+**Version:** 0.2.1 (beta) · OpenShift **4.22** (documented) · **lab-validated on OpenShift 5.0.6** / OpenShift Virtualization  
+
 **Images:** `quay.io/mfagotto/ip-rewrite-operator:0.2.1` (manager, UBI 10) · `:init-0.2.1` (libguestfs init) · segregated OLM `:bundle` / `:catalog` repos — see [docs/olm.md](docs/olm.md)
 
 Designed around OpenShift webhook TLS (Service CA for kustomize; OLM-injected certs for OLM), optional SCC management (`manageSCC`), and a fail-open webhook.

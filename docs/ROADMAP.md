@@ -14,7 +14,8 @@ Gate and matrix: [test-records/beta-0.2.0-gate.md](test-records/beta-0.2.0-gate.
 6. [x] **Label-only ascertain** — `enabled=true` without rewrite annotations → no init (unit + lab extras).
 7. [x] **SELinux on stock RHEL** — enforcing guests; init sets NM/ifcfg/cloud-init SELinux xattrs offline (`setxattr`). Webhook honors `IPRewriteConfig.spec.initContainerImage`.
 
-Release notes: [CHANGELOG.md](../CHANGELOG.md).
+Release notes: [CHANGELOG.md](../CHANGELOG.md).  
+Platform: documented on OpenShift **4.22**; **lab-validated on OpenShift 5.0.6** — [test-records/beta-0.2.1-ocp5.0.6.md](test-records/beta-0.2.1-ocp5.0.6.md). Bundle `com.redhat.openshift.versions: v4.22-v5.0`.
 
 ## 0.2.2 (planned)
 

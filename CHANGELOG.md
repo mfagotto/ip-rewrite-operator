@@ -14,6 +14,7 @@ Beta release replacing **0.2.0**. Offline guest IP rewrite for OpenShift Virtual
 - **OLM packaging** — segregated Quay repos for bundle and catalog; CSV digest-pinned relatedImages; production install is Subscription + `IPRewriteConfig` only (no post-install script).
 - **Webhook** — honors `IPRewriteConfig.spec.initContainerImage` / pull policy / `requestKVMDevice` over Deployment flag defaults.
 - **Lab** — 7-OS structured matrix `MATRIX_EXIT:0`; OLM smoke (rhel8 + win2019) PASS against digest-pinned install.
+- **Platform** — documented on OpenShift **4.22**; **lab-validated on OpenShift 5.0.6** (Virt 5.0.1) for OLM digest catalog + Method 2 RHEL 10 secondary Layer2 CUDN ([test-records/beta-0.2.1-ocp5.0.6.md](docs/test-records/beta-0.2.1-ocp5.0.6.md)). Bundle annotation `com.redhat.openshift.versions: v4.22-v5.0`.
 
 ### Images (Quay tags; CSV pins digests)
 

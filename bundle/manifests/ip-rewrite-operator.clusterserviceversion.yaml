@@ -32,7 +32,8 @@ spec:
   displayName: IP Rewrite Operator
   description: |
     Rewrites static IPv4 (and optional DNS) on PVC-backed VM disks before boot
-    for disaster recovery and lab cloning on OpenShift Virtualization 4.22.
+    for disaster recovery and lab cloning on OpenShift Virtualization
+    (OpenShift 4.22 documented; lab-validated on OpenShift 5.0.6).
 
     OLM install: Subscription → CSV Succeeded → apply an IPRewriteConfig.
     OLM creates the MutatingWebhookConfiguration and mounts webhook TLS at
